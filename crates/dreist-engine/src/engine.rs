@@ -1200,7 +1200,8 @@ impl Dreist {
     }
 
     /// Transport stop [re:0fd382]: every engine's gate off and
-    /// steps reset, pending scene changes dropped, Transport source 0.
+    /// steps reset, pending scene changes dropped, modulators stopped,
+    /// Transport source 0.
     pub fn stop(&mut self) {
         // A count-in never reached the transport start.
         let started = !self.in_preroll && !self.waiting_midi;
@@ -1222,6 +1223,10 @@ impl Dreist {
             e.state.restart_steps();
         }
         self.scenes.transport_stopped();
+        // [re:0e88a1]: every modulator hears the stop.
+        for m in self.mods.iter_mut().flatten() {
+            m.transport_stopped();
+        }
         self.host.values[src::TRANSPORT] = 0.0;
         self.cursor = SongCursor::new();
     }
@@ -2884,6 +2889,28 @@ mod tests {
         let (mut l, mut r) = (vec![0.0; 64], vec![0.0; 64]);
         g.process(&mut l, &mut r);
         assert!(l.iter().all(|v| v.is_finite()));
+    }
+
+    /// [re:a6d311] [re:0e88a1]: the mini sequencer steps while the
+    /// transport plays and holds its step once it stops.
+    #[test]
+    fn sequencer_stops_with_the_transport() {
+        let doc = dreist_formats::Node::parse(r#"<root version="3000"><Modulator name="Modulator0" Type="MiniSequencer" Rate_ActualParameter="1" /></root>"#).unwrap();
+        let mut g = Dreist::from_document(&doc, std::path::Path::new("."), 44_100.0, RenderOptions::default(), &mut Default::default()).unwrap();
+        let (mut l, mut r) = (vec![0.0; 512], vec![0.0; 512]);
+        let run = |g: &mut Dreist, l: &mut [f32], r: &mut [f32]| {
+            let mut seen = std::collections::BTreeSet::new();
+            for _ in 0..400 {
+                g.process(l, r);
+                seen.insert(g.seq_steps()[0]);
+            }
+            seen
+        };
+        assert_eq!(run(&mut g, &mut l, &mut r).len(), 1, "stopped before the first play");
+        g.start();
+        assert!(run(&mut g, &mut l, &mut r).len() > 1, "steps while playing");
+        g.stop();
+        assert_eq!(run(&mut g, &mut l, &mut r).len(), 1, "holds its step after the stop");
     }
 
     #[test]

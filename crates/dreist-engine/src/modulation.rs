@@ -272,6 +272,14 @@ impl Modulator {
         }
     }
 
+    /// [re:af82ac]: the sequencer stops ([re:a6d311]), so it does not step
+    /// while the transport is stopped (Trig mode still steps per note-on).
+    pub fn transport_stopped(&mut self) {
+        if let Gen::Seq(s) = &mut self.generator {
+            s.running = false;
+        }
+    }
+
     /// [re:a1abf2].
     pub fn transport_started(&mut self, ppq: f32, bpm: f32, host: &TransmodHost) {
         if let Gen::Seq(s) = &mut self.generator {
