@@ -152,7 +152,7 @@ fn effects_survive_odd_and_large_blocks() {
 
 #[test]
 fn effects_match_fingerprints() {
-    let mut golden = Golden::open("fx");
+    let mut golden = Golden::open_macos("fx");
     for kind in ported() {
         for (name, params) in param_sets().into_iter().filter(|(n, _)| matches!(*n, "default" | "one" | "rand1")) {
             let r = run(kind, 44_100.0, params, 256, Some(3.0));
