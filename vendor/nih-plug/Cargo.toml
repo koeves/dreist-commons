@@ -8,6 +8,8 @@
 # - CLAP state load asks the host to rescan the parameter values.
 # - VST3 `IPlugView::onKeyDown` / `onKeyUp` go to `Editor::host_key` (hosts
 #   such as Live on Windows pass the editor its keys that way).
+# - `Vst3Plugin::VST3_AUX_OUTPUTS_AS_MAIN` reports the auxiliary output
+#   ports as main buses (Studio One routes no aux output buses).
 
 [package]
 name = "nih_plug"

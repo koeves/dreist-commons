@@ -211,7 +211,11 @@ impl<P: Vst3Plugin> IComponent for Wrapper<P> {
 
                     kResultOk
                 } else if aux_output_idx < current_audio_io_layout.aux_output_ports.len() {
-                    info.bus_type = vst3_sys::vst::BusTypes::kAux as i32;
+                    info.bus_type = if P::VST3_AUX_OUTPUTS_AS_MAIN {
+                        vst3_sys::vst::BusTypes::kMain as i32
+                    } else {
+                        vst3_sys::vst::BusTypes::kAux as i32
+                    };
                     info.channel_count =
                         current_audio_io_layout.aux_output_ports[aux_output_idx].get() as i32;
                     u16strlcpy(
