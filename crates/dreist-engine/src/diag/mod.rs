@@ -190,6 +190,7 @@ mod thread {
 
     impl Stats {
         pub fn now() -> Stats {
+            #[cfg_attr(not(unix), allow(unused_mut))]
             let mut s = Stats::default();
             #[cfg(unix)]
             {
