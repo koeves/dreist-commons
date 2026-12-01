@@ -19,8 +19,11 @@ pub enum UiEvent {
     ValueChanged { path: Vec<usize>, name: String, id: i32, value: f32 },
     /// A text box edit was committed (Enter or focus loss).
     TextCommitted { path: Vec<usize>, name: String, text: String },
-    /// Mouse wheel over a custom control (`dy` in lines, positive = up).
-    Wheel { path: Vec<usize>, overload: String, dy: f32 },
+    /// Mouse wheel over a custom control: `dy` the dominant axis in lines
+    /// (positive = up), `dx` the sideways part of a sideways swipe or a
+    /// shift + wheel in lines (positive = towards the left end, as `dy` up
+    /// is towards the top), else 0.
+    Wheel { path: Vec<usize>, overload: String, dy: f32, dx: f32 },
     /// A popup menu item was chosen.
     MenuSelected { anchor: Vec<usize>, name: String, index: usize },
     /// A keyboard shortcut while no text box is being edited: "c", "v",
@@ -1013,7 +1016,8 @@ impl App {
     }
 
     pub fn mouse_wheel(&mut self, dy: f32) -> Vec<UiEvent> {
-        self.damage_only(|a| a.mouse_wheel_events(dy))
+        let dx = if self.mods.shift { dy } else { 0.0 };
+        self.damage_only(|a| a.mouse_wheel_events(dy, dx))
     }
 
     /// A wheel or trackpad scroll: `dx` / `dy` as the platform reports
@@ -1061,10 +1065,18 @@ impl App {
             });
         }
         let d = if dy.abs() >= dx.abs() { dy } else { dx };
-        self.mouse_wheel(if lines { d } else { d / 18.0 })
+        let side = if dx.abs() > dy.abs() {
+            dx
+        } else if self.mods.shift && dx == 0.0 {
+            dy
+        } else {
+            0.0
+        };
+        let unit = |v: f32| if lines { v } else { v / 18.0 };
+        self.damage_only(|a| a.mouse_wheel_events(unit(d), unit(side)))
     }
 
-    fn mouse_wheel_events(&mut self, dy: f32) -> Vec<UiEvent> {
+    fn mouse_wheel_events(&mut self, dy: f32, dx: f32) -> Vec<UiEvent> {
         let hit = self.hit(self.mouse.0, self.mouse.1);
         if let Some(p) = self.stepper_at(&hit) {
             return self.step(&p, dy.signum());
@@ -1072,7 +1084,7 @@ impl App {
         let Some(p) = self.custom(&hit) else { return Vec::new() };
         let overload = self.ctrl(&p).map(|c| c.overload.clone()).unwrap_or_default();
         self.dirty = true;
-        vec![UiEvent::Wheel { path: p, overload, dy }]
+        vec![UiEvent::Wheel { path: p, overload, dy, dx }]
     }
 
     /// Escape: an open menu closes ([re:f3a7e2]; the same in both
@@ -2067,6 +2079,39 @@ impl App {
         }
     }
 
+    /// Add to `damage` each custom-drawn control marked `optRepaintWhole`
+    /// that it touches but does not cover and whose drawing differs from
+    /// what the frame shows: a repaint of only part of it would show the new
+    /// drawing there and the old one beside it, and the frame would then
+    /// count as showing the new one. Controls that invalidate only the part
+    /// they change themselves (a playhead column) leave the option off.
+    fn widen_custom_damage(&mut self, scale: f32, custom: Option<&dyn crate::render::CustomDraw>, damage: &mut Vec<crate::ctrl::Rect>) {
+        let covers = |r: &crate::ctrl::Rect, a: &crate::ctrl::Rect| r.x <= a.x && r.y <= a.y && r.x + r.w >= a.x + a.w && r.y + r.h >= a.y + a.h;
+        loop {
+            let mut grew = false;
+            for i in 0..self.custom_marks.len() {
+                if !self.ctrl(&self.custom_marks[i].0).is_some_and(|c| c.attr("optRepaintWhole") == Some("true")) {
+                    continue;
+                }
+                let a = self.abs_rect(&self.custom_marks[i].0.clone());
+                if a.w <= 0 || a.h <= 0 || !damage.iter().any(|r| r.intersects(&a)) || damage.iter().any(|r| covers(r, &a)) {
+                    continue;
+                }
+                let changed = match (custom, self.custom_marks[i].1) {
+                    (Some(cd), Some(k)) => crate::render::replay_custom(&self.skin.styles, &mut self.fonts, &self.root, scale, cd, &self.custom_marks[i].0) != Some(k),
+                    _ => true,
+                };
+                if changed {
+                    damage.push(a);
+                    grew = true;
+                }
+            }
+            if !grew {
+                return;
+            }
+        }
+    }
+
     /// The controls part of [`App::invalidate_changes`]; false when the
     /// tree's shape changed (everything repaints).
     fn invalidate_tree_changes(&mut self, before: &Marks) -> bool {
@@ -2119,6 +2164,11 @@ impl App {
         // Everything the frame shows differently, for presenting.
         let mut changed = Vec::new();
         let full = self.dirty || !reusable;
+        // A code-drawn panel the damage only partly covers repaints whole
+        // when its drawing changed since the frame drew it.
+        if !full && !damage.is_empty() {
+            self.widen_custom_damage(scale, custom, &mut damage);
+        }
         if full {
             let drawn = std::cell::RefCell::new(Vec::new());
             let paths = std::cell::RefCell::new(Vec::new());
@@ -2481,6 +2531,84 @@ mod tests {
             step(&mut app, [30, 50], "#406080", &[a, b]);
             state.set([30, 50]);
         }
+    }
+
+    /// A code-drawn control marked `optRepaintWhole` whose drawing changed
+    /// without an invalidation (the drawer's state moved on its own)
+    /// repaints whole when other damage touches part of it: never part new,
+    /// part old, with the frame then counted as showing the new drawing.
+    #[test]
+    fn partly_damaged_custom_controls_repaint_whole() {
+        struct List<'a>(&'a std::cell::Cell<u8>);
+        impl crate::render::CustomDraw for List<'_> {
+            fn draw(&self, _r: &crate::render::Renderer, p: &mut crate::paint::Painter, c: &Ctrl) -> bool {
+                if c.overload != "List" {
+                    return false;
+                }
+                // The selected row's band.
+                p.fill_rect(crate::paint::RectF::new(0.0, 0.0, c.rect.w as f32, c.rect.h as f32), crate::Colour::rgba(240, 240, 240, 255));
+                p.fill_rect(crate::paint::RectF::new(0.0, self.0.get() as f32 * 10.0, c.rect.w as f32, 10.0), crate::Colour::rgba(120, 180, 240, 255));
+                true
+            }
+        }
+        let skin = Skin { dir: "/nonexistent".into(), ours: "/nonexistent".into(), theme: String::new(), styles: crate::style::StyleSheet::new(), cache: Default::default() };
+        let row = std::cell::Cell::new(1u8);
+        let mut list = Ctrl { class: "CtrlPanel".into(), overload: "List".into(), rect: crate::ctrl::Rect::new(10, 10, 100, 60), visible: true, enabled: true, ..Ctrl::default() };
+        // Without the option (a panel repainting its own parts), a corner
+        // repaint stays a corner.
+        let root = Ctrl { class: "root".into(), rect: crate::ctrl::Rect::new(0, 0, 120, 80), visible: true, enabled: true, children: vec![list.clone()], ..Ctrl::default() };
+        {
+            let mut app = App::new(skin.clone(), root);
+            let d = List(&row);
+            row.set(1);
+            let _ = app.render_frame_with(1.0, Some(&d));
+            row.set(3);
+            app.invalidate_rect(crate::ctrl::Rect::new(0, 0, 30, 30));
+            let _ = app.render_frame_with(1.0, Some(&d));
+            assert_eq!(app.frame_damage.as_ref().map(|d| d.len()), Some(1));
+            assert!(app.frame_damage.as_ref().unwrap()[0].w < 100);
+        }
+        list.set_attr("optRepaintWhole", "true".into());
+        let root = Ctrl { class: "root".into(), rect: crate::ctrl::Rect::new(0, 0, 120, 80), visible: true, enabled: true, children: vec![list], ..Ctrl::default() };
+        for scale in [1.0f32, 1.5, 2.0] {
+            let mut app = App::new(skin.clone(), root.clone());
+            let d = List(&row);
+            row.set(1);
+            let _ = app.render_frame_with(scale, Some(&d));
+            // The selection moves with no invalidation; something else
+            // repaints a corner of the list.
+            row.set(3);
+            app.invalidate_rect(crate::ctrl::Rect::new(0, 0, 30, 30));
+            let partial = app.render_frame_with(scale, Some(&d)).clone();
+            let full = crate::render_full(&app.skin, &mut app.fonts, &app.root, scale, Some(&d), None, None, None);
+            assert!(partial.data() == full.data(), "scale {scale}: the list repainted in part");
+            // Unchanged, a corner repaint stays a corner.
+            app.invalidate_rect(crate::ctrl::Rect::new(0, 0, 30, 30));
+            let _ = app.render_frame_with(scale, Some(&d));
+            assert_eq!(app.frame_damage.as_ref().map(|d| d.len()), Some(1), "scale {scale}");
+            assert!(app.frame_damage.as_ref().unwrap()[0].w < 100, "scale {scale}");
+        }
+    }
+
+    #[test]
+    fn custom_controls_get_the_sideways_wheel() {
+        let skin = Skin { dir: "/nonexistent".into(), ours: "/nonexistent".into(), theme: String::new(), styles: crate::style::StyleSheet::new(), cache: Default::default() };
+        let list = Ctrl { class: "CtrlPanel".into(), overload: "List".into(), rect: crate::ctrl::Rect::new(10, 10, 100, 60), visible: true, enabled: true, ..Ctrl::default() };
+        let root = Ctrl { class: "root".into(), rect: crate::ctrl::Rect::new(0, 0, 120, 80), visible: true, enabled: true, children: vec![list], ..Ctrl::default() };
+        let mut app = App::new(skin, root);
+        app.mouse_move(50.0, 30.0);
+        let wheel = |ev: Vec<UiEvent>| match ev.as_slice() {
+            [UiEvent::Wheel { overload, dy, dx, .. }] if overload == "List" => (*dy, *dx),
+            other => panic!("{other:?}"),
+        };
+        // A plain wheel has no sideways part.
+        assert_eq!(wheel(app.mouse_scroll(0.0, 2.0, true)), (2.0, 0.0));
+        // A sideways swipe keeps its dominant axis in dy and sets dx.
+        assert_eq!(wheel(app.mouse_scroll(-36.0, 9.0, false)), (-2.0, -2.0));
+        // Shift turns the wheel sideways.
+        app.mods.shift = true;
+        assert_eq!(wheel(app.mouse_scroll(0.0, -1.0, true)), (-1.0, -1.0));
+        assert_eq!(wheel(app.mouse_wheel(1.0)), (1.0, 1.0));
     }
 
     #[test]

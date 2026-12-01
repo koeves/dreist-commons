@@ -12,6 +12,11 @@ pub struct UiState {
     pub seq_steps: Option<[i32; 16]>,
     /// Retriggered transmod sources (bit mask) for the source flashes.
     pub mods_triggered: u32,
+    /// The live values the editor shows ([`dreist_engine::livemod`]): the
+    /// editor sets the view, the audio thread fills the snapshot.
+    pub mod_view: dreist_engine::livemod::LiveView,
+    pub mod_live: dreist_engine::livemod::LiveSnapshot,
+    pub mod_fresh: bool,
     /// Song position (QN) while playing.
     pub song_pos: Option<f64>,
     /// The host reports a loop this block.
@@ -55,6 +60,7 @@ pub struct Inbox {
     pub steps: [Option<u32>; 8],
     pub seq_steps: Option<[i32; 16]>,
     pub mods_triggered: u32,
+    pub mod_live: Option<dreist_engine::livemod::LiveSnapshot>,
     pub song_pos: Option<f64>,
     pub host_loop: bool,
     pub editor_messages: Vec<dreist_engine::binding::Message>,
@@ -81,6 +87,9 @@ impl Inbox {
         self.steps = s.steps;
         self.seq_steps = s.seq_steps.take();
         self.mods_triggered |= std::mem::take(&mut s.mods_triggered);
+        if std::mem::take(&mut s.mod_fresh) {
+            self.mod_live = Some(s.mod_live.clone());
+        }
         self.song_pos = s.song_pos;
         self.host_loop = s.host_loop;
         self.editor_messages.append(&mut s.editor_messages);
