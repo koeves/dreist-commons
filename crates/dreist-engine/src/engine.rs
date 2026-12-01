@@ -1848,7 +1848,10 @@ impl Dreist {
 
     /// [re:c4583c] [re:55a64c] [re:cd91fd]: the live values `view` asks
     /// for into `out` (no allocation).
-    pub fn fill_live(&self, view: crate::livemod::LiveView, out: &mut crate::livemod::LiveSnapshot) {
+    pub fn fill_live(&mut self, view: crate::livemod::LiveView, out: &mut crate::livemod::LiveSnapshot) {
+        // Only the viewed pad's voices report their layer parameters (the
+        // per-parameter transmod sums are not free).
+        self.live.viewed = (view.engine, view.pad);
         out.view = view;
         for l in 0..LAYERS {
             out.layers[l] = self.live.layer_params(view.engine, view.pad, l).copied().unwrap_or([-1.0; dreist_dsp::voice::LAYER_PARAMS]);
@@ -2320,9 +2323,11 @@ impl Dreist {
             let m = *self.voices[vi].voice.modulation();
             if layer_end {
                 // [re:b1312e]: the last voice of the layer in the order
-                // reports its modulated parameters.
-                if let Some(lp) = self.live.layer_params_mut(s.engine as usize, s.pad as usize, s.layer as usize) {
-                    self.voices[vi].voice.live_params(lp);
+                // reports its modulated parameters (on the viewed pad).
+                if self.live.viewed == (s.engine as usize, s.pad as usize) {
+                    if let Some(lp) = self.live.layer_params_mut(s.engine as usize, s.pad as usize, s.layer as usize) {
+                        self.voices[vi].voice.live_params(lp);
+                    }
                 }
                 self.layer_stage(vi, s, &m, out_l, out_r);
             }
@@ -3030,6 +3035,23 @@ mod tests {
         }
         g.fill_live(view, &mut snap);
         assert!((snap.layers[0][LayerParam::Pan as usize] - 0.75).abs() < 1e-4);
+        // Only the viewed pad's voices report: with another pad viewed, a
+        // new note here leaves the stored values; viewed again, the next
+        // block reports it.
+        let other = crate::livemod::LiveView { pad: 1, ..view };
+        g.fill_live(other, &mut snap);
+        g.pad_hit(0, 0, 64, 0);
+        for _ in 0..4 {
+            g.process(&mut l, &mut r);
+        }
+        g.fill_live(view, &mut snap);
+        assert!((snap.layers[0][LayerParam::Pan as usize] - 0.75).abs() < 1e-4, "not reported while pad 1 was viewed");
+        for _ in 0..2 {
+            g.process(&mut l, &mut r);
+        }
+        g.fill_live(view, &mut snap);
+        let pan = snap.layers[0][LayerParam::Pan as usize];
+        assert!(pan > 0.55 && pan < 0.7, "reported again, at velocity 64: {pan}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
