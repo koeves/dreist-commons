@@ -1,0 +1,112 @@
+clap-wrapper v0.18.0, AUv2: send a rescan's host notifications on the main thread
+
+A host may restore a state off the main thread while it holds a lock that its
+own main-thread listener waits for (JUCE's AU host does, pluginval's state test
+among others). A plugin that rescans its parameters from the state load (nih-plug
+does) then waits in AUEventListenerNotify for AudioToolbox's listener lock, which
+the main thread holds while it waits for the host's lock: a deadlock.
+
+param_rescan() still sets the parameters up at once. Off the main thread it
+leaves the notifications (and a bypass change) to onIdle(), which runs on the
+main thread, before it takes the instance lock that a host listener reading the
+new values back with AudioUnitGetParameter needs.
+
+diff --git a/src/detail/auv2/auv2_base_classes.h b/src/detail/auv2/auv2_base_classes.h
+index 123d61c..6080d69 100644
+--- a/src/detail/auv2/auv2_base_classes.h
++++ b/src/detail/auv2/auv2_base_classes.h
+@@ -659,6 +659,9 @@ class WrapAsAUV2 : public ausdk::AUBase,
+   void setupParameters(const clap_plugin_t *plugin, const clap_plugin_params_t *params) override final;
+ 
+   void param_rescan(clap_param_rescan_flags flags) override;
++  // The host notifications of a rescan: param_rescan() sends them on the main
++  // thread, onIdle() the ones a rescan off the main thread left behind.
++  void notifyParamRescan(clap_param_rescan_flags flags);
+ 
+   // ext_host_params
+   void param_clear(clap_id param, clap_param_clear_flags flags) override
+@@ -1065,6 +1068,10 @@ class WrapAsAUV2 : public ausdk::AUBase,
+   // nothing is pending.
+   std::atomic<uint32_t> _requestedUISize = 0;
+ 
++  // Set by param_rescan() when it is called off the main thread, serviced in
++  // onIdle(): the rescan flags whose host notifications are still to be sent.
++  std::atomic<uint32_t> _deferredRescanFlags = 0;
++
+   // set by mark_dirty(), serviced in onIdle()
+   std::atomic_bool _requestMarkDirty = false;
+   // Parameter gestures the plugin has begun and not ended yet: counted in
+diff --git a/src/wrapasauv2.cpp b/src/wrapasauv2.cpp
+index b63ab9d..4b50f6f 100644
+--- a/src/wrapasauv2.cpp
++++ b/src/wrapasauv2.cpp
+@@ -688,6 +688,30 @@ void WrapAsAUV2::param_rescan(clap_param_rescan_flags flags)
+   // Re-call setup parameters which will just reset info if the param exists
+   setupParameters(_plugin->_plugin, _plugin->_ext._params);
+ 
++  // The notifications below run the host's listeners before they return. A
++  // host may restore a state off the main thread while it holds a lock that
++  // its own main-thread listener waits for (JUCE's AU host does, pluginval's
++  // state tests among others), and a plugin that rescans from its state load
++  // then waits for AudioToolbox's listener lock, which the main thread holds
++  // while it waits for the host: a deadlock. Off the main thread the values
++  // are set up already, so only the news waits for onIdle().
++  if (!auv2shared_mm_is_main_thread())
++  {
++    if (_isBypassed != wasBypassed) _bypassChanged = true;
++    _deferredRescanFlags.fetch_or(flags);
++    return;
++  }
++  // setupParameters() re-reads the bypass parameter's value and may have
++  // flipped _isBypassed with it (a plugin that restored a bypassed state and
++  // rescanned, say). Announced here rather than through _bypassChanged:
++  // param_rescan is [main-thread], which is where a property change belongs.
++  if (_isBypassed != wasBypassed)
++    PropertyChanged(kAudioUnitProperty_BypassEffect, kAudioUnitScope_Global, 0);
++  notifyParamRescan(flags);
++}
++
++void WrapAsAUV2::notifyParamRescan(clap_param_rescan_flags flags)
++{
+   // Only the values changed (a preset the plugin loaded itself, say): the list
+   // and the infos are the ones the host has, so a new ParameterList, ParameterInfo
+   // and ClassInfo are the wrong news. Logic Pro takes its time over each of them:
+@@ -712,8 +736,6 @@ void WrapAsAUV2::param_rescan(clap_param_rescan_flags flags)
+       myEvent.mArgument.mParameter.mElement = 0;
+       AUEventListenerNotify(NULL, NULL, &myEvent);
+     }
+-    if (_isBypassed != wasBypassed)
+-      PropertyChanged(kAudioUnitProperty_BypassEffect, kAudioUnitScope_Global, 0);
+     return;
+   }
+ 
+@@ -721,13 +743,6 @@ void WrapAsAUV2::param_rescan(clap_param_rescan_flags flags)
+     PropertyChanged(kAudioUnitProperty_ParameterList, kAudioUnitScope_Global, 0);
+     PropertyChanged(kAudioUnitProperty_ParameterInfo, kAudioUnitScope_Global, 0);
+     PropertyChanged(kAudioUnitProperty_ClassInfo, kAudioUnitScope_Global, 0);
+-
+-    // setupParameters() re-reads the bypass parameter's value and may have
+-    // flipped _isBypassed with it (a plugin that restored a bypassed state and
+-    // rescanned, say). Announced here rather than through _bypassChanged:
+-    // param_rescan is [main-thread], which is where a property change belongs.
+-    if (_isBypassed != wasBypassed)
+-      PropertyChanged(kAudioUnitProperty_BypassEffect, kAudioUnitScope_Global, 0);
+     return;
+   }
+ 
+@@ -2121,6 +2136,15 @@ void WrapAsAUV2::pushQueuedEventsToHost()
+ 
+ void WrapAsAUV2::onIdle()
+ {
++  // A rescan the plugin asked for off the main thread (see param_rescan()),
++  // announced before the lock below is taken: a host's listener may read the
++  // new values back with AudioUnitGetParameter, which takes that lock, while
++  // the host holds the listener lock this notification waits for.
++  if (_plugin)
++  {
++    if (const auto flags = _deferredRescanFlags.exchange(0)) notifyParamRescan(flags);
++  }
++
+   // Preserve pending work when a host lifecycle call owns the CLAP main-thread state.
+   // Waiting here could block the real UI thread while host initialization waits for it.
+   const std::unique_lock<ausdk::AUMutex> mainThreadGuard(*_mainThreadMutex, std::try_to_lock);
