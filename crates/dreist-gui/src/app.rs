@@ -19,8 +19,11 @@ pub enum UiEvent {
     ValueChanged { path: Vec<usize>, name: String, id: i32, value: f32 },
     /// A text box edit was committed (Enter or focus loss).
     TextCommitted { path: Vec<usize>, name: String, text: String },
-    /// Mouse wheel over a custom control (`dy` in lines, positive = up).
-    Wheel { path: Vec<usize>, overload: String, dy: f32 },
+    /// Mouse wheel over a custom control: `dy` the dominant axis in lines
+    /// (positive = up), `dx` the sideways part of a sideways swipe or a
+    /// shift + wheel in lines (positive = towards the left end, as `dy` up
+    /// is towards the top), else 0.
+    Wheel { path: Vec<usize>, overload: String, dy: f32, dx: f32 },
     /// A popup menu item was chosen.
     MenuSelected { anchor: Vec<usize>, name: String, index: usize },
     /// A keyboard shortcut while no text box is being edited: "c", "v",
@@ -1013,7 +1016,8 @@ impl App {
     }
 
     pub fn mouse_wheel(&mut self, dy: f32) -> Vec<UiEvent> {
-        self.damage_only(|a| a.mouse_wheel_events(dy))
+        let dx = if self.mods.shift { dy } else { 0.0 };
+        self.damage_only(|a| a.mouse_wheel_events(dy, dx))
     }
 
     /// A wheel or trackpad scroll: `dx` / `dy` as the platform reports
@@ -1061,10 +1065,18 @@ impl App {
             });
         }
         let d = if dy.abs() >= dx.abs() { dy } else { dx };
-        self.mouse_wheel(if lines { d } else { d / 18.0 })
+        let side = if dx.abs() > dy.abs() {
+            dx
+        } else if self.mods.shift && dx == 0.0 {
+            dy
+        } else {
+            0.0
+        };
+        let unit = |v: f32| if lines { v } else { v / 18.0 };
+        self.damage_only(|a| a.mouse_wheel_events(unit(d), unit(side)))
     }
 
-    fn mouse_wheel_events(&mut self, dy: f32) -> Vec<UiEvent> {
+    fn mouse_wheel_events(&mut self, dy: f32, dx: f32) -> Vec<UiEvent> {
         let hit = self.hit(self.mouse.0, self.mouse.1);
         if let Some(p) = self.stepper_at(&hit) {
             return self.step(&p, dy.signum());
@@ -1072,7 +1084,7 @@ impl App {
         let Some(p) = self.custom(&hit) else { return Vec::new() };
         let overload = self.ctrl(&p).map(|c| c.overload.clone()).unwrap_or_default();
         self.dirty = true;
-        vec![UiEvent::Wheel { path: p, overload, dy }]
+        vec![UiEvent::Wheel { path: p, overload, dy, dx }]
     }
 
     /// Escape: an open menu closes ([re:f3a7e2]; the same in both
@@ -2576,6 +2588,27 @@ mod tests {
             assert_eq!(app.frame_damage.as_ref().map(|d| d.len()), Some(1), "scale {scale}");
             assert!(app.frame_damage.as_ref().unwrap()[0].w < 100, "scale {scale}");
         }
+    }
+
+    #[test]
+    fn custom_controls_get_the_sideways_wheel() {
+        let skin = Skin { dir: "/nonexistent".into(), ours: "/nonexistent".into(), theme: String::new(), styles: crate::style::StyleSheet::new(), cache: Default::default() };
+        let list = Ctrl { class: "CtrlPanel".into(), overload: "List".into(), rect: crate::ctrl::Rect::new(10, 10, 100, 60), visible: true, enabled: true, ..Ctrl::default() };
+        let root = Ctrl { class: "root".into(), rect: crate::ctrl::Rect::new(0, 0, 120, 80), visible: true, enabled: true, children: vec![list], ..Ctrl::default() };
+        let mut app = App::new(skin, root);
+        app.mouse_move(50.0, 30.0);
+        let wheel = |ev: Vec<UiEvent>| match ev.as_slice() {
+            [UiEvent::Wheel { overload, dy, dx, .. }] if overload == "List" => (*dy, *dx),
+            other => panic!("{other:?}"),
+        };
+        // A plain wheel has no sideways part.
+        assert_eq!(wheel(app.mouse_scroll(0.0, 2.0, true)), (2.0, 0.0));
+        // A sideways swipe keeps its dominant axis in dy and sets dx.
+        assert_eq!(wheel(app.mouse_scroll(-36.0, 9.0, false)), (-2.0, -2.0));
+        // Shift turns the wheel sideways.
+        app.mods.shift = true;
+        assert_eq!(wheel(app.mouse_scroll(0.0, -1.0, true)), (-1.0, -1.0));
+        assert_eq!(wheel(app.mouse_wheel(1.0)), (1.0, 1.0));
     }
 
     #[test]
