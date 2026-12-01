@@ -535,6 +535,9 @@ pub struct Dreist {
     voices: Vec<VoiceSlot>,
     /// Active voices in processing order (scratch, kept between blocks).
     voice_order: Vec<usize>,
+    /// What the strips and voices applied last, for the editor's
+    /// modulation marks.
+    live: crate::livemod::LiveStore,
     counter: u32,
     rng: Rng,
     options: RenderOptions,
@@ -1050,6 +1053,7 @@ impl Dreist {
             automation: Vec::with_capacity(1024),
             sub_start: 0,
             voice_order: Vec::with_capacity(512),
+            live: Default::default(),
             voices,
             counter: 0,
             rng: Rng::new(options.seed),
@@ -1200,7 +1204,8 @@ impl Dreist {
     }
 
     /// Transport stop [re:0fd382]: every engine's gate off and
-    /// steps reset, pending scene changes dropped, Transport source 0.
+    /// steps reset, pending scene changes dropped, modulators stopped,
+    /// Transport source 0.
     pub fn stop(&mut self) {
         // A count-in never reached the transport start.
         let started = !self.in_preroll && !self.waiting_midi;
@@ -1222,6 +1227,10 @@ impl Dreist {
             e.state.restart_steps();
         }
         self.scenes.transport_stopped();
+        // [re:0e88a1]: every modulator hears the stop.
+        for m in self.mods.iter_mut().flatten() {
+            m.transport_stopped();
+        }
         self.host.values[src::TRANSPORT] = 0.0;
         self.cursor = SongCursor::new();
     }
@@ -1423,6 +1432,7 @@ impl Dreist {
             }
         }
         swap(&mut self.voice_order, &mut old.voice_order);
+        swap(&mut self.live, &mut old.live);
         swap(&mut self.dur_recs, &mut old.dur_recs);
         self.counter = old.counter;
         swap(&mut self.rng, &mut old.rng);
@@ -1834,6 +1844,54 @@ impl Dreist {
     /// (current pattern, pattern power, gate) of engine `e`.
     pub fn engine_pattern_state(&self, e: usize) -> Option<(usize, bool, bool)> {
         self.engines.get(e).map(|x| (x.state.current_pattern, x.state.pattern_power, x.state.gate))
+    }
+
+    /// [re:c4583c] [re:55a64c] [re:cd91fd]: the live values `view` asks
+    /// for into `out` (no allocation).
+    pub fn fill_live(&mut self, view: crate::livemod::LiveView, out: &mut crate::livemod::LiveSnapshot) {
+        // Only the viewed pad's voices report their layer parameters (the
+        // per-parameter transmod sums are not free).
+        self.live.viewed = (view.engine, view.pad);
+        out.view = view;
+        for l in 0..LAYERS {
+            out.layers[l] = self.live.layer_params(view.engine, view.pad, l).copied().unwrap_or([-1.0; dreist_dsp::voice::LAYER_PARAMS]);
+            out.layer_strips[l] = self.live.layer_strip(view.engine, view.pad, l).copied().unwrap_or([-1.0; crate::livemod::STRIP]);
+        }
+        for p in 0..TRACKS {
+            out.pad_strips[p] = self.live.pad_strip(view.engine, p).copied().unwrap_or([-1.0; crate::livemod::STRIP]);
+        }
+        for e in 0..ENGINES {
+            out.engine_strips[e] = self.live.engine_strip(e).copied().unwrap_or([-1.0; crate::livemod::STRIP]);
+        }
+        out.fx = view.fx.and_then(|at| self.fx_chain_at(at)).map_or([[-1.0; crate::fx::FX_LIVE]; 6], |c| c.live);
+        let hm = self.host.m();
+        for (k, m) in self.mods.iter().enumerate().take(16) {
+            match m {
+                Some(m) => {
+                    out.mod_params[k] = m.last_params;
+                    // [re:37ad21]: the slot's source value from the block's
+                    // mean output, unipolar or bipolar as the source is.
+                    let (avg, g) = (m.last_output, m.gain(&hm));
+                    out.mod_out[k] = if self.host.unipolar[src::SLOT1 + k] { g * avg } else { ((avg + avg - 1.0) * g + 1.0) * 0.5 };
+                }
+                None => {
+                    out.mod_params[k] = [-1.0; crate::modulation::MAX_PARAMS];
+                    out.mod_out[k] = 0.0;
+                }
+            }
+        }
+    }
+
+    /// The effect chain at `[engine, pad, layer]` (−1 for none; aux returns
+    /// `[-4, aux, -1]`, the master `[-3, -1, -1]`).
+    fn fx_chain_at(&self, at: [i8; 3]) -> Option<&FxChain> {
+        match at {
+            [-3, _, _] => Some(&self.master_fx),
+            [-4, a, _] => self.aux.get(usize::try_from(a).ok()?).map(|a| &a.fx),
+            [e, -1, _] => self.engines.get(usize::try_from(e).ok()?).map(|x| &x.fx),
+            [e, p, -1] => self.engines.get(usize::try_from(e).ok()?)?.pads.get(usize::try_from(p).ok()?).map(|x| &x.fx),
+            [e, p, l] => self.engines.get(usize::try_from(e).ok()?)?.pads.get(usize::try_from(p).ok()?)?.layers.get(usize::try_from(l).ok()?).map(|x| &x.fx),
+        }
     }
 
     /// The engine's current (track-limited) step while playing, for the
@@ -2264,6 +2322,13 @@ impl Dreist {
             };
             let m = *self.voices[vi].voice.modulation();
             if layer_end {
+                // [re:b1312e]: the last voice of the layer in the order
+                // reports its modulated parameters (on the viewed pad).
+                if self.live.viewed == (s.engine as usize, s.pad as usize) {
+                    if let Some(lp) = self.live.layer_params_mut(s.engine as usize, s.pad as usize, s.layer as usize) {
+                        self.voices[vi].voice.live_params(lp);
+                    }
+                }
                 self.layer_stage(vi, s, &m, out_l, out_r);
             }
             if pad_end {
@@ -2453,7 +2518,12 @@ impl Dreist {
         let silence = (!layer.audible).then_some(Silence::AfterGain);
         // v1 pans once, at the layer, by the closing voice's Pan lane [re:f87c3f].
         let pan_lane = dreist_dsp::rules::get().pan_v1.then(|| self.voices[vi].voice.lanes()[dreist_dsp::voice::lane::PAN]);
-        let strip = Strip { fx: &mut layer.fx, sends: &mut layer.sends, aux_rows: &layer.aux, gain: &layer.gain, pan: &layer.pan, mix: &mut layer.mix, route: layer.route, silence, pan_lane };
+        let coarse = self.live.layer_params(s.engine as usize, s.pad as usize, s.layer as usize).map(|p| p[dreist_formats::LayerParam::CoarseTune as usize]);
+        let mut live = self.live.layer_strip_mut(s.engine as usize, s.pad as usize, s.layer as usize);
+        if let (Some(l), Some(c)) = (live.as_deref_mut(), coarse) {
+            l[2] = c;
+        }
+        let strip = Strip { fx: &mut layer.fx, sends: &mut layer.sends, aux_rows: &layer.aux, gain: &layer.gain, pan: &layer.pan, mix: &mut layer.mix, route: layer.route, silence, pan_lane, live };
         let acc = &mut self.meters.layer[(s.engine as usize * TRACKS + s.pad as usize) * LAYERS + s.layer as usize];
         mix_strip(strip, &ctx, m, None, pre, [l, r], Some([pl, pr]), aux, sub, [out_l, out_r], acc);
         fx_outs(&mut self.meters.fx_out, [s.engine as i8, s.pad as i8, s.layer as i8], &layer.fx);
@@ -2467,7 +2537,11 @@ impl Dreist {
         let pad = &mut self.engines[s.engine as usize].pads[s.pad as usize];
         let Buffers { pad: [l, r], engine: [el, er], aux, sub, .. } = &mut self.buf;
         let silence = pad.muted.then_some(Silence::InsteadOfGain);
-        let strip = Strip { fx: &mut pad.fx, sends: &mut pad.sends, aux_rows: &pad.aux, gain: &pad.gain, pan: &pad.pan, mix: &mut pad.mix, route: pad.route, silence, pan_lane: None };
+        let mut live = self.live.pad_strip_mut(s.engine as usize, s.pad as usize);
+        if let Some(l) = live.as_deref_mut() {
+            l[2] = param_sum(&pad.pitch, m);
+        }
+        let strip = Strip { fx: &mut pad.fx, sends: &mut pad.sends, aux_rows: &pad.aux, gain: &pad.gain, pan: &pad.pan, mix: &mut pad.mix, route: pad.route, silence, pan_lane: None, live };
         let acc = &mut self.meters.pad[s.engine as usize * TRACKS + s.pad as usize];
         mix_strip(strip, &ctx, m, lanes.as_ref().map(|l| &l[..]), pre, [l, r], Some([el, er]), aux, sub, [out_l, out_r], acc);
         fx_outs(&mut self.meters.fx_out, [s.engine as i8, s.pad as i8, -1], &pad.fx);
@@ -2480,7 +2554,11 @@ impl Dreist {
         let eng = &mut self.engines[s.engine as usize];
         let Buffers { engine: [l, r], aux, sub, .. } = &mut self.buf;
         let silence = eng.muted.then_some(Silence::InsteadOfGain);
-        let strip = Strip { fx: &mut eng.fx, sends: &mut eng.sends, aux_rows: &eng.aux, gain: &eng.gain, pan: &eng.pan, mix: &mut eng.mix, route: eng.route, silence, pan_lane: None };
+        let mut live = self.live.engine_strip_mut(s.engine as usize);
+        if let Some(l) = live.as_deref_mut() {
+            l[2] = param_sum(&eng.pitch, m);
+        }
+        let strip = Strip { fx: &mut eng.fx, sends: &mut eng.sends, aux_rows: &eng.aux, gain: &eng.gain, pan: &eng.pan, mix: &mut eng.mix, route: eng.route, silence, pan_lane: None, live };
         mix_strip(strip, &ctx, m, None, pre, [l, r], None, aux, sub, [out_l, out_r], &mut self.meters.engine[s.engine as usize]);
         fx_outs(&mut self.meters.fx_out, [s.engine as i8, -1, -1], &eng.fx);
         self.end_stage(vi, 2);
@@ -2517,6 +2595,9 @@ struct Strip<'a> {
     silence: Option<Silence>,
     /// The step's Pan lane pushing the pan ([`dreist_dsp::rules::Rules::pan_v1`], layers).
     pan_lane: Option<f32>,
+    /// Where the strip leaves its applied gain, pan and sends
+    /// ([`crate::livemod::STRIP`]).
+    live: Option<&'a mut [f32; crate::livemod::STRIP]>,
 }
 
 /// A strip's processing: effects (with the voice's step lanes for pads),
@@ -2542,8 +2623,16 @@ fn mix_strip(
     }
     send(st.sends, st.aux_rows, m, [l, r], aux, |k| pre[k]);
     let pan = param_sum(st.pan, m);
+    let gain = param_sum(st.gain, m);
+    if let Some(live) = st.live {
+        live[0] = gain;
+        live[1] = pan;
+        for k in 0..4 {
+            live[3 + k] = param_sum(&st.aux_rows[k], m);
+        }
+    }
     let pan = st.pan_lane.map_or(pan, |l| dreist_dsp::convert::modulate_pos_neg(pan, l));
-    st.mix.set(param_sum(st.gain, m), pan);
+    st.mix.set(gain, pan);
     match st.silence {
         None => st.mix.process(l, r),
         Some(Silence::AfterGain) => {
@@ -2884,6 +2973,108 @@ mod tests {
         let (mut l, mut r) = (vec![0.0; 64], vec![0.0; 64]);
         g.process(&mut l, &mut r);
         assert!(l.iter().all(|v| v.is_finite()));
+    }
+
+    /// [re:d45697] [re:37ad21]: each modulator slot reports the parameters
+    /// its last block used and its output; an empty slot −1 and 0.
+    #[test]
+    fn live_values_report_the_modulators() {
+        let doc = dreist_formats::Node::parse(r#"<root version="3000"><Modulator name="Modulator0" Type="LFO" Rate_ActualParameter="0.9" /></root>"#).unwrap();
+        let mut g = Dreist::from_document(&doc, std::path::Path::new("."), 44_100.0, RenderOptions::default(), &mut Default::default()).unwrap();
+        let (mut l, mut r) = (vec![0.0; 256], vec![0.0; 256]);
+        let mut snap = crate::livemod::LiveSnapshot::default();
+        let mut outs = std::collections::BTreeSet::new();
+        for _ in 0..200 {
+            g.process(&mut l, &mut r);
+            g.fill_live(crate::livemod::LiveView::default(), &mut snap);
+            outs.insert((snap.mod_out[0] * 1000.0) as i32);
+        }
+        assert!((snap.mod_params[0][1] - 0.9).abs() < 1e-6, "the rate as used: {}", snap.mod_params[0][1]);
+        assert!(outs.len() > 5, "the output moves: {outs:?}");
+        assert!(snap.mod_out[0] >= 0.0 && snap.mod_out[0] <= 1.0);
+        assert_eq!(snap.mod_params[1][0], -1.0, "empty slot");
+    }
+
+    /// [re:b1312e] [re:169cd6]: the live layer values start at −1, follow
+    /// the playing voice's modulation and keep the last value afterwards.
+    #[test]
+    fn live_values_follow_the_playing_voice() {
+        use dreist_formats::LayerParam;
+        let dir = std::env::temp_dir().join(format!("dreist-livemod-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wav = dir.join("tone.wav");
+        let tone: Vec<f32> = (0..4410).map(|i| (i as f32 * 0.05).sin() * 0.5).collect();
+        crate::write_wav(&wav, 44_100, &tone, &tone).unwrap();
+        let pan_vel = super::doc::attr_name(LayerParam::Pan.name(), 3).unwrap();
+        let xml = format!(
+            r#"<root version="3000"><Engine name="Engine0"><Pad name="Pad0"><Layer name="Layer0" version="3300" AudioFileName="{}" Pan="0.5" {pan_vel}="0.25" FilterCutoff="0.3" AmpEnvHold="0.3" /></Pad></Engine></root>"#,
+            wav.display()
+        );
+        let doc = dreist_formats::Node::parse(&xml).unwrap();
+        let mut g = Dreist::from_document(&doc, &dir, 44_100.0, RenderOptions::default(), &mut Default::default()).unwrap();
+        let (mut l, mut r) = (vec![0.0; 256], vec![0.0; 256]);
+        let mut snap = crate::livemod::LiveSnapshot::default();
+        let view = crate::livemod::LiveView { engine: 0, pad: 0, fx: Some([0, 0, 0]) };
+        g.process(&mut l, &mut r);
+        g.fill_live(view, &mut snap);
+        assert_eq!(snap.layers[0][LayerParam::Pan as usize], -1.0, "nothing played yet");
+        assert_eq!(snap.layer_strips[0][0], -1.0);
+        g.pad_hit(0, 0, 127, 0);
+        for _ in 0..4 {
+            g.process(&mut l, &mut r);
+        }
+        g.fill_live(view, &mut snap);
+        let pan = snap.layers[0][LayerParam::Pan as usize];
+        assert!((pan - 0.75).abs() < 1e-4, "base 0.5 + velocity depth 0.25: {pan}");
+        assert!((snap.layers[0][LayerParam::FilterCutoff as usize] - 0.3).abs() < 1e-6, "unmodulated: the base");
+        assert!((snap.layer_strips[0][1] - 0.75).abs() < 1e-4, "the layer strip's pan");
+        assert!(snap.pad_strips[0][0] >= 0.0 && snap.engine_strips[0][0] >= 0.0, "pad and engine strips ran");
+        // Long after the note: the last values stay.
+        for _ in 0..2000 {
+            g.process(&mut l, &mut r);
+        }
+        g.fill_live(view, &mut snap);
+        assert!((snap.layers[0][LayerParam::Pan as usize] - 0.75).abs() < 1e-4);
+        // Only the viewed pad's voices report: with another pad viewed, a
+        // new note here leaves the stored values; viewed again, the next
+        // block reports it.
+        let other = crate::livemod::LiveView { pad: 1, ..view };
+        g.fill_live(other, &mut snap);
+        g.pad_hit(0, 0, 64, 0);
+        for _ in 0..4 {
+            g.process(&mut l, &mut r);
+        }
+        g.fill_live(view, &mut snap);
+        assert!((snap.layers[0][LayerParam::Pan as usize] - 0.75).abs() < 1e-4, "not reported while pad 1 was viewed");
+        for _ in 0..2 {
+            g.process(&mut l, &mut r);
+        }
+        g.fill_live(view, &mut snap);
+        let pan = snap.layers[0][LayerParam::Pan as usize];
+        assert!(pan > 0.55 && pan < 0.7, "reported again, at velocity 64: {pan}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// [re:a6d311] [re:0e88a1]: the mini sequencer steps while the
+    /// transport plays and holds its step once it stops.
+    #[test]
+    fn sequencer_stops_with_the_transport() {
+        let doc = dreist_formats::Node::parse(r#"<root version="3000"><Modulator name="Modulator0" Type="MiniSequencer" Rate_ActualParameter="1" /></root>"#).unwrap();
+        let mut g = Dreist::from_document(&doc, std::path::Path::new("."), 44_100.0, RenderOptions::default(), &mut Default::default()).unwrap();
+        let (mut l, mut r) = (vec![0.0; 512], vec![0.0; 512]);
+        let run = |g: &mut Dreist, l: &mut [f32], r: &mut [f32]| {
+            let mut seen = std::collections::BTreeSet::new();
+            for _ in 0..400 {
+                g.process(l, r);
+                seen.insert(g.seq_steps()[0]);
+            }
+            seen
+        };
+        assert_eq!(run(&mut g, &mut l, &mut r).len(), 1, "stopped before the first play");
+        g.start();
+        assert!(run(&mut g, &mut l, &mut r).len() > 1, "steps while playing");
+        g.stop();
+        assert_eq!(run(&mut g, &mut l, &mut r).len(), 1, "holds its step after the stop");
     }
 
     #[test]

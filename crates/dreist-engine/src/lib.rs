@@ -12,6 +12,7 @@ pub mod gsa;
 pub mod harness;
 pub mod hold;
 pub mod live;
+pub mod livemod;
 pub mod load;
 pub mod memory;
 pub mod rex;

@@ -33,7 +33,7 @@ libc = "0.2"
 # cpal and midir as nih-plug's standalone (vendor/nih-plug) resolves them,
 # so the app links one copy of each.
 cpal = "=0.15.3"
-midir = "=0.11.1"
+midir = "=0.11.2"
 # Linux: the XDG desktop portal backend only (no GTK; no Wayland client,
 # the windows are X11).
 rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
