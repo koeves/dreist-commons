@@ -35,10 +35,16 @@ pub enum FxTarget {
     Trim,
 }
 
+/// Live values per slot: the 12 parameters, then mix, level and trim.
+pub const FX_LIVE: usize = 15;
+
 /// A loaded chain with its parameter rows.
 pub struct FxChain {
     pub chain: EffectChain,
     rows: Vec<Option<SlotRows>>,
+    /// The values the last `update` applied, per slot (−1 before the
+    /// first; [re:55a64c], `EffectChain::GetTransmodValue`).
+    pub live: [[f32; FX_LIVE]; 6],
 }
 
 impl FxChain {
@@ -76,7 +82,7 @@ impl FxChain {
                 rows[slot] = Some(r);
             }
         }
-        FxChain { chain, rows }
+        FxChain { chain, rows, live: [[-1.0; FX_LIVE]; 6] }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -97,12 +103,17 @@ impl FxChain {
                 },
                 None => r.is_active,
             };
-            fx.mix = param_sum(&r.mix, m) * lane(40 + 9 * n);
-            fx.level = param_sum(&r.level, m) * lane(41 + 9 * n);
-            fx.trim_target = param_sum(&r.trim, m);
+            let live = &mut self.live[n];
+            live[12] = param_sum(&r.mix, m);
+            live[13] = param_sum(&r.level, m);
+            live[14] = param_sum(&r.trim, m);
+            fx.mix = live[12] * lane(40 + 9 * n);
+            fx.level = live[13] * lane(41 + 9 * n);
+            fx.trim_target = live[14];
             for (k, p) in r.params.iter().enumerate().take(12) {
                 let modulated = p[1..].iter().any(|d| *d != 0.0);
                 let v = if modulated { param_sum(p, m) } else { p[0] };
+                live[k] = v;
                 fx.push_parameter(k, v * lane(42 + 9 * n + k));
             }
         }

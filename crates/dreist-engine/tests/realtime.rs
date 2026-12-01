@@ -50,6 +50,10 @@ fn play(g: &mut Dreist, gui: &mut Gui, block: usize, blocks: usize, live: bool) 
     let (mut l, mut r) = (vec![0.0f32; block], vec![0.0f32; block]);
     let mut subs_store: Vec<[Vec<f32>; 2]> = (0..16).map(|_| [vec![0.0; block], vec![0.0; block]]).collect();
     let input = [vec![0.0f32; block], vec![0.0f32; block]];
+    // The editor's modulation marks: the plugin fills this on the audio
+    // thread after each block.
+    let mut marks = dreist_engine::livemod::LiveSnapshot::default();
+    let view = dreist_engine::livemod::LiveView { engine: 0, pad: 0, fx: Some([0, 0, -1]) };
     let mut calls = 0;
     for b in 0..blocks {
         let mut subs: Vec<[&mut [f32]; 2]> = subs_store.iter_mut().map(|[a, b]| [&mut a[..], &mut b[..]]).collect();
@@ -85,6 +89,7 @@ fn play(g: &mut Dreist, gui: &mut Gui, block: usize, blocks: usize, live: bool) 
                 }
             }
             g.process_with_input(&mut l, &mut r, &mut subs, Some([&input[0], &input[1]]));
+            g.fill_live(view, &mut marks);
         });
         calls += n;
         drain(g, gui);
