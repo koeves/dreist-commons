@@ -47,7 +47,8 @@ pub struct Pad {
 pub struct Layer {
     pub index: u32,
     pub name: Option<String>,
-    /// Path relative to the owning file's `.samples` folder, `/`-separated.
+    /// Sample path, `/`-separated: relative to the owning file's `.samples`
+    /// folder, or to the file's folder for the factory's `[RELATIVE]` names.
     pub audio_file: Option<String>,
     pub start_end: Option<Markers>,
     pub loop_markers: Option<Markers>,
@@ -99,7 +100,7 @@ impl Project {
         if raw.class != "root" {
             return Err(Error::Structure(format!("expected <root>, found <{}>", raw.class)));
         }
-        let audio_files = raw.children_of("AudioFileManager").flat_map(|m| m.children.iter()).filter_map(|c| c.attr("string")).map(normalize_path).collect();
+        let audio_files = raw.children_of("AudioFileManager").flat_map(|m| m.children.iter()).filter_map(|c| c.attr("string").or(c.text.as_deref())).map(normalize_path).collect();
         let engines = raw.children_of("Engine").map(Engine::from_node).collect();
         let tempo = raw.children_of("TimeInfo").next().and_then(|t| t.f32("Tempo"));
         Ok(Project { version: raw.version, current_engine: raw.u32("CurrentEngine"), tempo, audio_files, engines, raw })
@@ -208,9 +209,10 @@ impl Track {
     }
 }
 
-/// v2 writes Windows separators on every platform.
+/// v2 writes Windows separators on every platform; the factory marks
+/// paths relative to the owning file's folder with a `[RELATIVE]` prefix.
 pub fn normalize_path(p: &str) -> String {
-    p.replace('\\', "/")
+    p.strip_prefix("[RELATIVE]").unwrap_or(p).replace('\\', "/")
 }
 
 /// Folder holding samples saved alongside `file`: `Foo.geist` -> `Foo.samples/`.
@@ -221,7 +223,8 @@ pub fn samples_dir(file: &Path) -> PathBuf {
 /// A layer's `AudioFileName` as a path. Relative names resolve in the
 /// file's samples folder (v2's own files); names that are not there
 /// resolve next to the file itself (the original Lite kits refer to their
-/// library as `../../Hits/...` from the kit's folder).
+/// library as `../../Hits/...` from the kit's folder, and the factory's
+/// `[RELATIVE]` names arrive prefix-stripped by [`normalize_path`]).
 pub fn resolve_sample(samples: &Path, name: &str) -> PathBuf {
     let rel = normalize_path(name);
     let p = Path::new(&rel);
@@ -256,5 +259,27 @@ mod resolve_tests {
         // Missing everywhere: the samples folder path (for the missing files list).
         assert_eq!(resolve_sample(&s, "x.wav"), s.join("x.wav"));
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The factory's artist presets keep their samples in a `samples/`
+    /// folder beside the preset, marked `[RELATIVE]` in AudioFileName.
+    #[test]
+    fn relative_marker_resolves_next_to_the_file() {
+        let d = std::env::temp_dir().join(format!("dreist-relative-{}", std::process::id()));
+        let preset = d.join("Artist/P.geist");
+        std::fs::create_dir_all(d.join("Artist/samples")).unwrap();
+        std::fs::write(d.join("Artist/samples/a.wav"), b"").unwrap();
+        assert_eq!(normalize_path("[RELATIVE]samples\\a.wav"), "samples/a.wav");
+        let s = samples_dir(&preset);
+        assert_eq!(resolve_sample(&s, "[RELATIVE]samples/a.wav"), d.join("Artist/samples/a.wav"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// AudioFileManager paths stored as element text read like `string=` ones.
+    #[test]
+    fn audio_files_read_element_text() {
+        let n = Node::parse("<root><AudioFileManager name=\"FileManager\"><VString name=\"AudioFile0Path\">samples/a.wav</VString><VString name=\"AudioFile1Path\" string=\"samples/b.wav\" /></AudioFileManager></root>").unwrap();
+        let p = Project::from_node(n).unwrap();
+        assert_eq!(p.audio_files, vec!["samples/a.wav", "samples/b.wav"]);
     }
 }
