@@ -123,6 +123,7 @@ fn own_image() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     /// XDG folders: absolute values only, else the home fallback.
+    #[cfg(unix)]
     #[test]
     fn xdg_dirs_take_absolute_values_only() {
         // A variable no other test reads.
