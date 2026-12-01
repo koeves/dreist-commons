@@ -8,7 +8,8 @@ the main thread holds while it waits for the host's lock: a deadlock.
 
 param_rescan() still sets the parameters up at once. Off the main thread it
 leaves the notifications (and a bypass change) to onIdle(), which runs on the
-main thread.
+main thread, before it takes the instance lock that a host listener reading the
+new values back with AudioUnitGetParameter needs.
 
 diff --git a/src/detail/auv2/auv2_base_classes.h b/src/detail/auv2/auv2_base_classes.h
 index 123d61c..6080d69 100644
@@ -36,7 +37,7 @@ index 123d61c..6080d69 100644
    std::atomic_bool _requestMarkDirty = false;
    // Parameter gestures the plugin has begun and not ended yet: counted in
 diff --git a/src/wrapasauv2.cpp b/src/wrapasauv2.cpp
-index b63ab9d..e5b7044 100644
+index b63ab9d..4b50f6f 100644
 --- a/src/wrapasauv2.cpp
 +++ b/src/wrapasauv2.cpp
 @@ -688,6 +688,30 @@ void WrapAsAUV2::param_rescan(clap_param_rescan_flags flags)
@@ -93,13 +94,19 @@ index b63ab9d..e5b7044 100644
      return;
    }
  
-@@ -2129,6 +2144,9 @@ void WrapAsAUV2::onIdle()
+@@ -2121,6 +2136,15 @@ void WrapAsAUV2::pushQueuedEventsToHost()
  
-   pushQueuedEventsToHost();
- 
-+  // A rescan the plugin asked for off the main thread (see param_rescan()).
-+  if (const auto flags = _deferredRescanFlags.exchange(0)) notifyParamRescan(flags);
+ void WrapAsAUV2::onIdle()
+ {
++  // A rescan the plugin asked for off the main thread (see param_rescan()),
++  // announced before the lock below is taken: a host's listener may read the
++  // new values back with AudioUnitGetParameter, which takes that lock, while
++  // the host holds the listener lock this notification waits for.
++  if (_plugin)
++  {
++    if (const auto flags = _deferredRescanFlags.exchange(0)) notifyParamRescan(flags);
++  }
 +
-   if (_presetListChanged.exchange(false))
-   {
-     // The crawl finished (or found more). Rebuild and tell the host to
+   // Preserve pending work when a host lifecycle call owns the CLAP main-thread state.
+   // Waiting here could block the real UI thread while host initialization waits for it.
+   const std::unique_lock<ausdk::AUMutex> mainThreadGuard(*_mainThreadMutex, std::try_to_lock);
