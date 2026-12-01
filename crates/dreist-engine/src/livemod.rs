@@ -3,8 +3,9 @@
 //! [re:55a64c] [re:cd91fd]): the audio thread stores what it applied, the
 //! editor reads it each tick.
 //!
-//! - Layers: the newest playing voice of each layer writes its modulated
-//!   layer parameters (normalised) every block.
+//! - Layers: the newest playing voice of each layer of the viewed pad
+//!   (the last [`LiveView`] asked for) writes its modulated layer
+//!   parameters (normalised) every block; other pads' voices skip it.
 //! - Strips (layer, pad and engine mixer channels): gain, pan, pitch and the
 //!   four aux sends as the strip applied them.
 //! - Effects: kept in each chain ([`crate::fx::FxChain::live`]).
@@ -22,6 +23,8 @@ pub const STRIP: usize = 7;
 
 /// The audio thread's store, allocated once.
 pub struct LiveStore {
+    /// The engine and pad whose voices report their layer parameters.
+    pub viewed: (usize, usize),
     layer_params: Vec<[f32; LAYER_PARAMS]>,
     layer_strips: Vec<[f32; STRIP]>,
     pad_strips: Vec<[f32; STRIP]>,
@@ -31,6 +34,7 @@ pub struct LiveStore {
 impl Default for LiveStore {
     fn default() -> Self {
         LiveStore {
+            viewed: (0, 0),
             layer_params: vec![[-1.0; LAYER_PARAMS]; ENGINES * TRACKS * LAYERS],
             layer_strips: vec![[-1.0; STRIP]; ENGINES * TRACKS * LAYERS],
             pad_strips: vec![[-1.0; STRIP]; ENGINES * TRACKS],
