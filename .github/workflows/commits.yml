@@ -2,9 +2,10 @@ name: Commits
 
 # Commit subjects follow Conventional Commits (see CONTRIBUTING.md): the
 # pull request title on pull requests into dev (squash merges make it the commit),
-# the commits since the last release tag everywhere else; # version, changelog and release notes are generated from them. Runs on pull
-# requests, inside the release (release.yml) and by hand (release-on-main.yml
-# dispatches it on the follow-up changelog pull request's branch).
+# the commits since the last release tag everywhere else; version, changelog
+# and release notes are generated from them; the release pull request (into
+# main) shows the version it releases (release-version). Runs on pull
+# requests, inside the release (release.yml) and by hand.
 on:
   pull_request:
     branches: [dev, main]
@@ -56,3 +57,43 @@ jobs:
             fi
           done < <(git log --no-merges --format='%h %s' "$range")
           exit $bad
+
+  release-version:
+    # On the release pull request (into main): the version its merge releases
+    # (.github/release/next-version.sh; `Release-As: X.Y.Z` in the body or a
+    # commit overrides it), in the job summary and as the pull request's title
+    # ("chore(release): vX.Y.Z", or "chore: sync dev into main (no release)").
+    # Fails only when that version is not usable (already tagged, not X.Y.Z).
+    if: github.event_name == 'pull_request' && github.base_ref == 'main'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pull-requests: write # the title
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      # The pull request's merge result (the default checkout): what main
+      # will be, with the last tag in its history.
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: git-cliff
+      - name: The version this release pull request releases
+        id: version
+        env:
+          BODY: ${{ github.event.pull_request.body }}
+        run: |
+          printf '%s\n' "$BODY" > "$RUNNER_TEMP/pr-body.txt"
+          PR_BODY_FILE="$RUNNER_TEMP/pr-body.txt" .github/release/next-version.sh
+      - name: The title
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+          NUMBER: ${{ github.event.pull_request.number }}
+          TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          if [ -n "$TAG" ]; then want="chore(release): $TAG"; else want="chore: sync dev into main (no release)"; fi
+          if [ "$TITLE" != "$want" ]; then
+            gh pr edit "$NUMBER" -R "$GITHUB_REPOSITORY" --title "$want"
+            echo "Title: $want (was: $TITLE)" >> "$GITHUB_STEP_SUMMARY"
+          fi

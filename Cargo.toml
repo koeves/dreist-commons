@@ -1,10 +1,10 @@
 [workspace]
 resolver = "2"
-members = ["crates/dreist-formats", "crates/dreist-dsp", "crates/dreist-engine", "crates/dreist-gui", "crates/dreist-testkit", "crates/dreist-host"]
+members = ["crates/dreist-formats", "crates/dreist-dsp", "crates/dreist-engine", "crates/dreist-gui", "crates/dreist-testkit", "crates/dreist-host", "crates/dreist-editor-core"]
 
 [workspace.package]
 edition = "2024"
-version = "0.2.3"
+version = "0.0.0" # the release is the vX.Y.Z tag; release builds write it in
 license = "MIT OR Apache-2.0"
 
 # The DSP follows the original closely: constants as the original
@@ -33,7 +33,7 @@ libc = "0.2"
 # cpal and midir as nih-plug's standalone (vendor/nih-plug) resolves them,
 # so the app links one copy of each.
 cpal = "=0.15.3"
-midir = "=0.11.1"
+midir = "=0.11.2"
 # Linux: the XDG desktop portal backend only (no GTK; no Wayland client,
 # the windows are X11).
 rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }

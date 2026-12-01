@@ -3,9 +3,11 @@ name: Release on main
 # Merging the release pull request (dev -> main) releases: the version comes
 # from the commits since the last tag (.github/release/next-version.sh; a
 # `Release-As: X.Y.Z` line in the pull request's body or a commit message
-# overrides it), the merge commit is tagged `vX.Y.Z`, release.yml publishes
-# it, and a follow-up pull request brings the changelog and the version into
-# dev. Nothing is released when no commit since the tag is releasable.
+# overrides it), the merge commit is tagged `vX.Y.Z` and release.yml
+# publishes it with the changelog section as its notes. Nothing is released
+# when no commit since the tag is releasable. Afterwards dev is
+# fast-forwarded to main (.github/release/sync-dev.sh), and the issues the
+# released pull requests close are closed (.github/release/close-issues.sh).
 on:
   push:
     branches: [main]
@@ -62,51 +64,55 @@ jobs:
       upload: true
     permissions:
       contents: write
+      pull-requests: write # release.yml -> commits.yml (release-version)
 
-  changelog:
-    # A pull request into dev with the changelog and the version. Pull
-    # requests opened with GITHUB_TOKEN start no pull_request workflows, so
-    # the checks run by workflow_dispatch on its branch (their check runs land
-    # on its head commit and count as its required checks); auto-merge (merge
-    # commit) merges it once they pass. Its branch starts at the tagged merge
-    # commit, so dev then contains the tag.
+  issues:
+    # The issues the released pull requests close ("Closes #N"): GitHub
+    # ignores the keywords on pull requests into dev
+    # (.github/release/close-issues.sh).
     needs: [version, release]
+    if: needs.version.outputs.tag != '' && needs.release.result == 'success'
     runs-on: ubuntu-24.04
     permissions:
-      contents: write
-      pull-requests: write
-      actions: write # dispatch the checks
-    env:
-      TAG: ${{ needs.version.outputs.tag }}
-      VERSION: ${{ needs.version.outputs.version }}
-      BRANCH: release/changelog-${{ needs.version.outputs.tag }}
-      GH_TOKEN: ${{ github.token }}
+      contents: read
+      issues: write
+      pull-requests: read
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: refs/tags/${{ needs.version.outputs.tag }}
           fetch-depth: 0
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: taiki-e/install-action@v2
+      - name: Close the released issues
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.version.outputs.tag }}
+        run: .github/release/close-issues.sh "$TAG"
+
+  dev:
+    # dev follows main with the DEV_SYNC_KEY deploy key (the dev ruleset's
+    # bypass): a fast-forward, or main merged into dev when dev has moved on;
+    # a sync pull request only when that merge conflicts. Skipped while the
+    # secret is not set.
+    needs: [version, release]
+    if: always() && needs.version.result == 'success' && needs.release.result != 'failure' && needs.release.result != 'cancelled'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write # the sync branch
+      pull-requests: write
+      actions: write # dispatch the checks
+    env:
+      DEV_SYNC_KEY: ${{ secrets.DEV_SYNC_KEY }}
+    steps:
+      - name: No deploy key
+        if: env.DEV_SYNC_KEY == ''
+        run: echo "::notice::DEV_SYNC_KEY is not set, so dev was not fast-forwarded to main."
+      - uses: actions/checkout@v7
+        if: env.DEV_SYNC_KEY != ''
         with:
-          tool: git-cliff
-      - name: Changelog and version
-        run: |
-          git switch -c "$BRANCH"
-          .github/release/changelog.sh "$TAG"
-          .github/release/stamp-version.sh "$VERSION"
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git commit -am "docs(release): changelog and version for $TAG"
-          git push origin "$BRANCH"
-      - name: Pull request into dev
-        run: |
-          url=$(gh pr create --base dev --head "$BRANCH" \
-            --title "docs(release): changelog and version for $TAG" \
-            --body "CHANGELOG.md and the workspace version for the release $TAG (opened by release-on-main.yml; merges itself once its checks pass).")
-          for wf in ci.yml commits.yml codeql.yml; do
-            gh workflow run "$wf" --ref "$BRANCH"
-          done
-          if ! gh pr merge "$url" --auto --squash; then
-            echo "::warning::Auto-merge is not available: merge $url by hand once its checks pass."
-          fi
+          fetch-depth: 0
+          ssh-key: ${{ secrets.DEV_SYNC_KEY }}
+          persist-credentials: true
+      - name: Fast-forward dev
+        if: env.DEV_SYNC_KEY != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: .github/release/sync-dev.sh
