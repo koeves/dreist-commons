@@ -79,7 +79,7 @@ enum Gen {
 
 /// One modulator slot (`Modulator`).
 /// More than any modulator type's parameter count (the sequencer's 22 plus gain).
-const MAX_PARAMS: usize = 32;
+pub const MAX_PARAMS: usize = 32;
 
 pub struct Modulator {
     pub kind: ModulatorType,
@@ -93,6 +93,11 @@ pub struct Modulator {
     generator: Gen,
     sr: f32,
     buf: Vec<f32>,
+    /// [re:d45697]: the parameters as the last block used them
+    /// (`GetLastTransmodParameter`).
+    pub last_params: [f32; MAX_PARAMS],
+    /// [re:37ad21]: the last block's mean output (`GetLastOutput`).
+    pub last_output: f32,
 }
 
 impl Modulator {
@@ -139,7 +144,18 @@ impl Modulator {
             ModulatorType::Constant => Gen::Const,
             ModulatorType::BouncingBall => Gen::Ball(BouncingBall::new(sr)),
         };
-        Some(Modulator { kind, rows, reset_at_start: n.bool("ResetAtStart").unwrap_or(true), pad_trig, eng_trig, generator, sr, buf: Vec::with_capacity(crate::engine::SUB_BLOCK) })
+        Some(Modulator {
+            kind,
+            rows,
+            reset_at_start: n.bool("ResetAtStart").unwrap_or(true),
+            pad_trig,
+            eng_trig,
+            generator,
+            sr,
+            buf: Vec::with_capacity(crate::engine::SUB_BLOCK),
+            last_params: [0.0; MAX_PARAMS],
+            last_output: 0.0,
+        })
     }
 
     /// Keep `old`'s running state when it is the same type (an engine
@@ -173,6 +189,7 @@ impl Modulator {
     pub fn process(&mut self, n: usize, host: &TransmodHost, bpm: f32) -> f32 {
         let m = host.m();
         let p = self.params(&m);
+        self.last_params = p;
         self.buf.clear();
         self.buf.resize(n, 0.0);
         let sync = self.rows.first().map(|r| r[0]).unwrap_or(1.0);
@@ -202,7 +219,15 @@ impl Modulator {
             Gen::Const => self.buf.fill(p[0]),
             Gen::Ball(b) => b.process(&mut self.buf, p[0], p[1]),
         }
+        if n > 0 {
+            self.last_output = self.buf.iter().sum::<f32>() / n as f32;
+        }
         self.buf.iter().fold(f32::MIN, |a, b| a.max(*b)).max(if n == 0 { 0.0 } else { f32::MIN })
+    }
+
+    /// The parameter count of this modulator (gain included).
+    pub fn param_count(&self) -> usize {
+        self.rows.len()
     }
 
     /// [re:4ecad8]. `note` = triggered by a pad/engine;

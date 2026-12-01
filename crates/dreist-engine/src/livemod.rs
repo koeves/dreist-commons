@@ -100,6 +100,11 @@ pub struct LiveSnapshot {
     pub engine_strips: [[f32; STRIP]; ENGINES],
     /// The viewed effect chain's slots ([`crate::fx::FX_LIVE`] values each).
     pub fx: [[f32; crate::fx::FX_LIVE]; 6],
+    /// Per modulator slot: its parameters as the last block used them
+    /// ([re:d45697]; −1 for an empty slot) and its output as the slot's
+    /// source value from the block's mean ([re:37ad21]).
+    pub mod_params: [[f32; crate::modulation::MAX_PARAMS]; 16],
+    pub mod_out: [f32; 16],
 }
 
 impl Default for LiveSnapshot {
@@ -111,6 +116,8 @@ impl Default for LiveSnapshot {
             pad_strips: [[-1.0; STRIP]; TRACKS],
             engine_strips: [[-1.0; STRIP]; ENGINES],
             fx: [[-1.0; crate::fx::FX_LIVE]; 6],
+            mod_params: [[-1.0; crate::modulation::MAX_PARAMS]; 16],
+            mod_out: [0.0; 16],
         }
     }
 }

@@ -1861,6 +1861,22 @@ impl Dreist {
             out.engine_strips[e] = self.live.engine_strip(e).copied().unwrap_or([-1.0; crate::livemod::STRIP]);
         }
         out.fx = view.fx.and_then(|at| self.fx_chain_at(at)).map_or([[-1.0; crate::fx::FX_LIVE]; 6], |c| c.live);
+        let hm = self.host.m();
+        for (k, m) in self.mods.iter().enumerate().take(16) {
+            match m {
+                Some(m) => {
+                    out.mod_params[k] = m.last_params;
+                    // [re:37ad21]: the slot's source value from the block's
+                    // mean output, unipolar or bipolar as the source is.
+                    let (avg, g) = (m.last_output, m.gain(&hm));
+                    out.mod_out[k] = if self.host.unipolar[src::SLOT1 + k] { g * avg } else { ((avg + avg - 1.0) * g + 1.0) * 0.5 };
+                }
+                None => {
+                    out.mod_params[k] = [-1.0; crate::modulation::MAX_PARAMS];
+                    out.mod_out[k] = 0.0;
+                }
+            }
+        }
     }
 
     /// The effect chain at `[engine, pad, layer]` (−1 for none; aux returns
@@ -2952,6 +2968,26 @@ mod tests {
         let (mut l, mut r) = (vec![0.0; 64], vec![0.0; 64]);
         g.process(&mut l, &mut r);
         assert!(l.iter().all(|v| v.is_finite()));
+    }
+
+    /// [re:d45697] [re:37ad21]: each modulator slot reports the parameters
+    /// its last block used and its output; an empty slot −1 and 0.
+    #[test]
+    fn live_values_report_the_modulators() {
+        let doc = dreist_formats::Node::parse(r#"<root version="3000"><Modulator name="Modulator0" Type="LFO" Rate_ActualParameter="0.9" /></root>"#).unwrap();
+        let mut g = Dreist::from_document(&doc, std::path::Path::new("."), 44_100.0, RenderOptions::default(), &mut Default::default()).unwrap();
+        let (mut l, mut r) = (vec![0.0; 256], vec![0.0; 256]);
+        let mut snap = crate::livemod::LiveSnapshot::default();
+        let mut outs = std::collections::BTreeSet::new();
+        for _ in 0..200 {
+            g.process(&mut l, &mut r);
+            g.fill_live(crate::livemod::LiveView::default(), &mut snap);
+            outs.insert((snap.mod_out[0] * 1000.0) as i32);
+        }
+        assert!((snap.mod_params[0][1] - 0.9).abs() < 1e-6, "the rate as used: {}", snap.mod_params[0][1]);
+        assert!(outs.len() > 5, "the output moves: {outs:?}");
+        assert!(snap.mod_out[0] >= 0.0 && snap.mod_out[0] <= 1.0);
+        assert_eq!(snap.mod_params[1][0], -1.0, "empty slot");
     }
 
     /// [re:b1312e] [re:169cd6]: the live layer values start at −1, follow
