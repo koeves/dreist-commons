@@ -976,6 +976,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    // Unix only: Windows `moved()` is a no-op, so a second writer cannot
+    // follow the rotation; single-writer rotation is covered on every
+    // platform by `the_log_rotates_and_keeps_its_lines`.
+    #[cfg(unix)]
     #[test]
     fn two_writers_of_one_log_follow_its_rotation() {
         let dir = std::env::temp_dir().join(format!("dreist-diag-shared-{}", std::process::id()));
