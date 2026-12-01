@@ -2067,6 +2067,34 @@ impl App {
         }
     }
 
+    /// Add to `damage` each custom-drawn control it touches but does not
+    /// cover whose drawing differs from what the frame shows: a repaint of
+    /// only part of it would show the new drawing there and the old one
+    /// beside it, and the frame would then count as showing the new one.
+    fn widen_custom_damage(&mut self, scale: f32, custom: Option<&dyn crate::render::CustomDraw>, damage: &mut Vec<crate::ctrl::Rect>) {
+        let covers = |r: &crate::ctrl::Rect, a: &crate::ctrl::Rect| r.x <= a.x && r.y <= a.y && r.x + r.w >= a.x + a.w && r.y + r.h >= a.y + a.h;
+        loop {
+            let mut grew = false;
+            for i in 0..self.custom_marks.len() {
+                let a = self.abs_rect(&self.custom_marks[i].0.clone());
+                if a.w <= 0 || a.h <= 0 || !damage.iter().any(|r| r.intersects(&a)) || damage.iter().any(|r| covers(r, &a)) {
+                    continue;
+                }
+                let changed = match (custom, self.custom_marks[i].1) {
+                    (Some(cd), Some(k)) => crate::render::replay_custom(&self.skin.styles, &mut self.fonts, &self.root, scale, cd, &self.custom_marks[i].0) != Some(k),
+                    _ => true,
+                };
+                if changed {
+                    damage.push(a);
+                    grew = true;
+                }
+            }
+            if !grew {
+                return;
+            }
+        }
+    }
+
     /// The controls part of [`App::invalidate_changes`]; false when the
     /// tree's shape changed (everything repaints).
     fn invalidate_tree_changes(&mut self, before: &Marks) -> bool {
@@ -2119,6 +2147,11 @@ impl App {
         // Everything the frame shows differently, for presenting.
         let mut changed = Vec::new();
         let full = self.dirty || !reusable;
+        // A code-drawn panel the damage only partly covers repaints whole
+        // when its drawing changed since the frame drew it.
+        if !full && !damage.is_empty() {
+            self.widen_custom_damage(scale, custom, &mut damage);
+        }
         if full {
             let drawn = std::cell::RefCell::new(Vec::new());
             let paths = std::cell::RefCell::new(Vec::new());
@@ -2480,6 +2513,48 @@ mod tests {
             // Back to an earlier state: still repainted.
             step(&mut app, [30, 50], "#406080", &[a, b]);
             state.set([30, 50]);
+        }
+    }
+
+    /// A code-drawn control whose drawing changed without an invalidation
+    /// (the drawer's state moved on its own) repaints whole when other
+    /// damage touches part of it: never part new, part old, with the frame
+    /// then counted as showing the new drawing.
+    #[test]
+    fn partly_damaged_custom_controls_repaint_whole() {
+        struct List<'a>(&'a std::cell::Cell<u8>);
+        impl crate::render::CustomDraw for List<'_> {
+            fn draw(&self, _r: &crate::render::Renderer, p: &mut crate::paint::Painter, c: &Ctrl) -> bool {
+                if c.overload != "List" {
+                    return false;
+                }
+                // The selected row's band.
+                p.fill_rect(crate::paint::RectF::new(0.0, 0.0, c.rect.w as f32, c.rect.h as f32), crate::Colour::rgba(240, 240, 240, 255));
+                p.fill_rect(crate::paint::RectF::new(0.0, self.0.get() as f32 * 10.0, c.rect.w as f32, 10.0), crate::Colour::rgba(120, 180, 240, 255));
+                true
+            }
+        }
+        let skin = Skin { dir: "/nonexistent".into(), ours: "/nonexistent".into(), theme: String::new(), styles: crate::style::StyleSheet::new(), cache: Default::default() };
+        let list = Ctrl { class: "CtrlPanel".into(), overload: "List".into(), rect: crate::ctrl::Rect::new(10, 10, 100, 60), visible: true, enabled: true, ..Ctrl::default() };
+        let root = Ctrl { class: "root".into(), rect: crate::ctrl::Rect::new(0, 0, 120, 80), visible: true, enabled: true, children: vec![list], ..Ctrl::default() };
+        let row = std::cell::Cell::new(1u8);
+        for scale in [1.0f32, 1.5, 2.0] {
+            let mut app = App::new(skin.clone(), root.clone());
+            let d = List(&row);
+            row.set(1);
+            let _ = app.render_frame_with(scale, Some(&d));
+            // The selection moves with no invalidation; something else
+            // repaints a corner of the list.
+            row.set(3);
+            app.invalidate_rect(crate::ctrl::Rect::new(0, 0, 30, 30));
+            let partial = app.render_frame_with(scale, Some(&d)).clone();
+            let full = crate::render_full(&app.skin, &mut app.fonts, &app.root, scale, Some(&d), None, None, None);
+            assert!(partial.data() == full.data(), "scale {scale}: the list repainted in part");
+            // Unchanged, a corner repaint stays a corner.
+            app.invalidate_rect(crate::ctrl::Rect::new(0, 0, 30, 30));
+            let _ = app.render_frame_with(scale, Some(&d));
+            assert_eq!(app.frame_damage.as_ref().map(|d| d.len()), Some(1), "scale {scale}");
+            assert!(app.frame_damage.as_ref().unwrap()[0].w < 100, "scale {scale}");
         }
     }
 
