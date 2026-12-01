@@ -1853,11 +1853,25 @@ impl<'s> Renderer<'s> {
             let (a, b) = (y(base), y(base + depth));
             p.fill_rect(RectF::new(inset, a.min(b), w - 2.0 * inset, (a - b).abs()), zone);
         }
+        self.transmod_slider_mark(p, c, base, hs);
         let ring = s.colour(st, "colHandleBorder", Colour::WHITE);
         let dot = s.colour(st, "colHandleFill", Colour::BLACK);
         let r = RectF::new(0.0, hy, w - (w * mod_dim).round(), hs);
         p.fill_ellipse(r, ring);
         p.fill_ellipse(r.inset((w * 0.125).ceil()), dot);
+    }
+
+    /// [re:108df2]: the live modulation mark of a transmod slider, drawn
+    /// before the handle: a full-width bar floor(hs / 4) tall from the
+    /// handle centre at the live position (`modPosition`, else the base
+    /// value), in colModulationPos.
+    fn transmod_slider_mark(&self, p: &mut Painter, c: &Ctrl, base: f32, hs: f32) {
+        let st = self.style(c);
+        let (w, h) = (c.rect.w as f32, c.rect.h as f32);
+        let pos = c.attr("modPosition").and_then(|v| v.trim().parse::<f32>().ok()).unwrap_or(base).clamp(0.0, 1.0);
+        let y = (hs * 0.5).trunc() + ((1.0 - pos) * (h - hs)).trunc();
+        let col = self.styles.colour(st, "colModulationPos", std_col("Red"));
+        p.fill_rect(RectF::new(0.0, y, w, (hs * 0.25).floor().max(1.0)), col);
     }
 
     /// Opt-in `optTransmodLayers` on an `optModStrip` slider: the layers
@@ -1900,6 +1914,7 @@ impl<'s> Renderer<'s> {
                 p.fill_ellipse(r.inset(i), dot);
             }
         }
+        self.transmod_slider_mark(p, c, base, hs);
         let r = RectF::new(0.0, hy, w - (w * c.attr_f32("realModDim", 0.25)).round(), hs);
         p.fill_ellipse(r, ring);
         p.fill_ellipse(r.inset((w * 0.125).ceil()), dot);
@@ -2899,6 +2914,31 @@ mod tests {
         assert_eq!(at(17, 2), vec![0, 255, 0]);
         assert_eq!(at(5, 2), vec![128, 128, 128]);
         assert_eq!(at(5, 97), vec![32, 32, 32]);
+    }
+
+    /// [re:108df2]: the slider's live mark, a full-width bar from the handle
+    /// centre at `modPosition` (else the base value), under the handle.
+    #[test]
+    fn transmod_slider_draws_the_live_mark() {
+        let tm: &[(&str, &str)] = &[
+            ("colFill", "#808080"),
+            ("colAltFill", "#202020"),
+            ("colModTrackFill", "#00FF00"),
+            ("colHandleBorder", "#FFFFFF"),
+            ("colHandleFill", "#000000"),
+            ("colModulationPos", "#FF0000"),
+            ("optModStrip", "true"),
+        ];
+        let s = sheet(&[("T", "CtrlTransmodStyle", tm)]);
+        let mut c = ctrl("CtrlTransmodSlider", "T", 20, 100, &[("realModDim", "0.3"), ("modPosition", "0.1")]);
+        c.value = 0.9;
+        let px = draw(&s, &c);
+        let at = |x: usize, y: usize| px[(y * 20 + x) * 4..(y * 20 + x) * 4 + 3].to_vec();
+        // hs = 14, the bar at 7 + trunc(0.9 · 86) = 84, 3 px tall, across
+        // the strip too.
+        assert_eq!(at(17, 85), vec![255, 0, 0]);
+        assert_eq!(at(2, 85), vec![255, 0, 0]);
+        assert_ne!(at(17, 80), vec![255, 0, 0]);
     }
 
     #[test]

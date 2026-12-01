@@ -411,6 +411,17 @@ impl Voice {
         &self.modv
     }
 
+    /// The voice's modulated layer parameters (normalised, the transmod
+    /// sum as the voice applies it) into `out`; nothing before a start.
+    pub fn live_params(&self, out: &mut [f32; LAYER_PARAMS]) {
+        if self.setup.is_none() {
+            return;
+        }
+        for (p, o) in out.iter_mut().enumerate() {
+            *o = self.modulated(p);
+        }
+    }
+
     /// The note's step lanes after randomisation (pad FX read these).
     pub fn lanes(&self) -> Lanes {
         self.lanes
