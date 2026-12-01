@@ -1,5 +1,5 @@
 //! Waveform peaks for the editors' sample displays: min/max buckets per
-//! channel, decoded off the UI thread in a live window, with each shown
+//! channel plus full-resolution detail for zoomed-in views, decoded off the UI thread in a live window, with each shown
 //! file checked for changes at most once a second, so drawing a waveform
 //! never touches the disk.
 //!
@@ -19,6 +19,13 @@ pub const BUCKETS: usize = 2048;
 
 /// Waveforms kept (most recently shown).
 pub const KEPT: usize = 16;
+
+/// Memory the kept waveforms may use; past it the least recently shown
+/// are dropped (the newest is always kept).
+pub const BUDGET: usize = 256 << 20;
+
+/// Frames per bucket of each detail level over the one below.
+const FAN: usize = 16;
 
 /// How often a shown file is checked for changes.
 pub const RECHECK: Duration = Duration::from_secs(1);
@@ -45,6 +52,45 @@ pub struct Peaks {
     pub rate: f32,
     /// Zero crossings of the left channel (frame after each crossing).
     pub zeros: Vec<u32>,
+    /// Full-resolution detail for zoomed-in views ([`Peaks::range`]).
+    detail: Detail,
+}
+
+/// Every frame of each channel as 16 bits, and (min, max) levels of
+/// [`FAN`], [`FAN`]², … frames per bucket over it.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Detail {
+    raw: Vec<Vec<i16>>,
+    /// (frames per bucket, buckets per channel), finest first.
+    levels: Vec<(usize, Vec<Vec<(i16, i16)>>)>,
+}
+
+const SCALE: f32 = i16::MAX as f32;
+
+fn quantize(x: f32, round: fn(f32) -> f32) -> i16 {
+    round(x.clamp(-1.0, 1.0) * SCALE) as i16
+}
+
+impl Detail {
+    fn new(channels: &[&[f32]]) -> Detail {
+        let raw: Vec<Vec<i16>> = channels.iter().map(|c| c.iter().map(|&x| quantize(x, f32::round)).collect()).collect();
+        let mut levels: Vec<(usize, Vec<Vec<(i16, i16)>>)> = Vec::new();
+        let n = raw.first().map_or(0, Vec::len);
+        let mut per = FAN;
+        while per < n {
+            let buckets = match levels.last() {
+                None => raw.iter().map(|c| c.chunks(FAN).map(|b| b.iter().fold((i16::MAX, i16::MIN), |(lo, hi), &x| (lo.min(x), hi.max(x)))).collect()).collect(),
+                Some((_, below)) => below.iter().map(|c| c.chunks(FAN).map(|b| b.iter().fold((i16::MAX, i16::MIN), |(lo, hi), &(l, h)| (lo.min(l), hi.max(h)))).collect()).collect(),
+            };
+            levels.push((per, buckets));
+            per *= FAN;
+        }
+        Detail { raw, levels }
+    }
+
+    fn bytes(&self) -> usize {
+        self.raw.iter().map(|c| c.len() * 2).sum::<usize>() + self.levels.iter().flat_map(|(_, l)| l).map(|c| c.len() * 4).sum::<usize>()
+    }
 }
 
 impl Peaks {
@@ -61,7 +107,40 @@ impl Peaks {
         let peaks = |ch: &[f32]| ch.chunks(per).map(|c| c.iter().fold((f32::MAX, f32::MIN), |(lo, hi), &x| (lo.min(x), hi.max(x)))).collect::<Vec<_>>();
         let channels = std::iter::once(peaks(&data.left)).chain(data.right.as_deref().map(peaks)).collect();
         let zeros = data.left.windows(2).enumerate().filter(|(_, w)| (w[0] <= 0.0) != (w[1] <= 0.0)).map(|(i, _)| i as u32 + 1).collect();
-        Some(Peaks { channels, frames: n, zeros, rate: data.sample_rate.max(1.0) })
+        let detail = Detail::new(&std::iter::once(&data.left[..]).chain(data.right.as_deref()).collect::<Vec<_>>());
+        Some(Peaks { channels, frames: n, zeros, rate: data.sample_rate.max(1.0), detail })
+    }
+
+    /// (min, max) of channel `ch` over frames `a..b` (fractional, as a
+    /// pixel column spans them), at the resolution the span needs: single
+    /// frames when zoomed all the way in. `None` past the file's end or
+    /// for a missing channel.
+    pub fn range(&self, ch: usize, a: f64, b: f64) -> Option<(f32, f32)> {
+        let raw = self.detail.raw.get(ch)?;
+        let a0 = a.max(0.0).floor() as usize;
+        if a0 >= raw.len() {
+            return None;
+        }
+        let b0 = (b.ceil() as usize).max(a0 + 1).min(raw.len());
+        let span = b0 - a0;
+        // The coarsest level with buckets of at most a quarter of the span,
+        // so a column reads at most 4·FAN + 2 values and its edges stray
+        // under a quarter column.
+        let level = self.detail.levels.iter().rev().find(|(per, _)| per * 4 <= span);
+        let (lo, hi) = match level {
+            None => raw[a0..b0].iter().fold((i16::MAX, i16::MIN), |(lo, hi), &x| (lo.min(x), hi.max(x))),
+            Some((per, buckets)) => {
+                let c = &buckets[ch];
+                let (i, j) = (a0 / per, b0.div_ceil(*per).min(c.len()));
+                c[i..j].iter().fold((i16::MAX, i16::MIN), |(lo, hi), &(l, h)| (lo.min(l), hi.max(h)))
+            }
+        };
+        Some((lo as f32 / SCALE, hi as f32 / SCALE))
+    }
+
+    /// Memory held, roughly.
+    pub fn bytes(&self) -> usize {
+        self.channels.iter().map(|c| c.len() * 8).sum::<usize>() + self.zeros.len() * 4 + self.detail.bytes()
     }
 
     /// The left channel's buckets.
@@ -166,6 +245,11 @@ impl PeaksCache {
         if self.entries.len() > KEPT {
             self.entries.remove(0);
         }
+        let bytes = |e: &Entry| e.slot.peaks().map_or(0, Peaks::bytes);
+        let mut total: usize = self.entries.iter().map(bytes).sum();
+        while total > BUDGET && self.entries.len() > 1 {
+            total -= bytes(&self.entries.remove(0));
+        }
         self.entries.last().and_then(|e| e.slot.peaks())
     }
 
@@ -217,6 +301,39 @@ mod tests {
         // ...then reloaded.
         cache.entries[0].checked -= RECHECK;
         assert_eq!(frames(&mut cache).0, 500);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A long file zoomed in to a few frames per column still shows each
+    /// frame, and a column over the whole file shows its full range.
+    #[test]
+    fn range_answers_at_the_zoomed_resolution() {
+        let dir = std::env::temp_dir().join(format!("dreist-peaks-range-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("long.wav");
+        // Three minutes at 44.1 kHz: a slow ramp with one spike.
+        let n = 44100 * 180;
+        let mut left: Vec<f32> = (0..n).map(|i| (i as f32 / n as f32) * 0.5).collect();
+        left[1_000_000] = 0.9;
+        let right = vec![-0.25f32; n];
+        crate::write_wav(&file, 44100, &left, &right).unwrap();
+        let pk = Peaks::load(&file).unwrap();
+        let near = |x: f32, y: f32| (x - y).abs() < 1e-3;
+        // One frame per column: the frame itself, not a 0.1 s bucket.
+        let (lo, hi) = pk.range(0, 1_000_000.0, 1_000_001.0).unwrap();
+        assert!(near(lo, 0.9) && near(hi, 0.9), "{lo} {hi}");
+        let (lo, hi) = pk.range(0, 1_000_001.0, 1_000_002.0).unwrap();
+        assert!(near(lo, hi) && near(lo, 1_000_001.0 / n as f32 * 0.5), "{lo} {hi}");
+        // A few seconds across a 2000 px view: ~66 frames per column.
+        let per = 3.0 * 44100.0 / 2000.0;
+        let (lo, hi) = pk.range(0, 2_000_000.0, 2_000_000.0 + per).unwrap();
+        assert!(hi - lo < 1e-4, "{lo} {hi}");
+        // The whole file in one column, both channels.
+        let (lo, hi) = pk.range(0, 0.0, n as f64).unwrap();
+        assert!(near(lo, 0.0) && near(hi, 0.9));
+        assert_eq!(pk.range(1, 0.0, n as f64).map(|(l, h)| near(l, -0.25) && near(h, -0.25)), Some(true));
+        assert_eq!(pk.range(0, n as f64, n as f64 + 5.0), None);
+        assert_eq!(pk.range(2, 0.0, 1.0), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
