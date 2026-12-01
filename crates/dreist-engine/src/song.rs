@@ -91,6 +91,11 @@ impl Song {
                 song.tracks[i] = parts;
             }
         }
+        // Room for timeline inserts without growing on the audio thread; past it,
+        // raw messages grow like the original (the editor swaps prepared tracks).
+        for t in &mut song.tracks {
+            t.reserve(64);
+        }
         song
     }
 
