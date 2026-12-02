@@ -149,6 +149,12 @@ cp "$script" "$work/bare/install.sh"
 HOME=$H XDG_DATA_HOME='' XDG_CONFIG_HOME='' DESTDIR=$R sh "$work/bare/install.sh" --app "$app" --uninstall >/dev/null 2>&1 || bad "--app uninstall exits 0"
 gone "VST3" "$vst3"
 
+echo "== --app takes a plain name only"
+for name in .. . ../x "a b" -x; do
+    if HOME=$H DESTDIR=$R sh "$work/bare/install.sh" --app "$name" --uninstall >/dev/null 2>&1; then bad "--app '$name' refused"; else ok "--app '$name' refused"; fi
+done
+[ -d "$H" ] && ok "home kept" || bad "home kept"
+
 echo "== system-wide staging"
 run --system >/dev/null 2>&1 || bad "--system exits 0"
 if [ "$os" = Linux ]; then
