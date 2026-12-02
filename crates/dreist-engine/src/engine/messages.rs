@@ -1248,7 +1248,7 @@ mod tests {
 
     #[test]
     fn song_recording_reports_user_pattern_changes() {
-        let p = std::path::PathBuf::from(std::env::var("HOME").unwrap()).join(dreist_formats::legacy::CONTENT_DIR).join(dreist_formats::legacy::DEMO_FACTORY).join("Presets/Hollow.geist");
+        let p = dreist_formats::legacy::content_dir().join(dreist_formats::legacy::DEMO_FACTORY).join("Presets/Hollow.geist");
         let Ok(proj) = dreist_formats::Project::load(&p) else { return };
         let mut cache = crate::audio::SampleCache::default();
         let Some(mut g) = Dreist::from_document(&proj.raw, &dreist_formats::model::samples_dir(&p), 44100.0, RenderOptions::default(), &mut cache) else { return };

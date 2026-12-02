@@ -199,6 +199,30 @@ fn pattern_edits_do_not_touch_the_heap() {
     }
 }
 
+/// Song part inserts posted on the audio thread (bindings, MIDI learn):
+/// the loaded tracks carry headroom, so inserts within it never grow.
+#[test]
+fn song_part_inserts_do_not_touch_the_heap() {
+    let Some(p) = presets().into_iter().next() else { return };
+    let samples = dreist_formats::model::samples_dir(&p);
+    let mut g = engine(&doc_for(&p, |_| {}), &samples, SR);
+    g.set_document_mirroring(false);
+    g.start();
+    let mut gui = Gui { preview: Arc::new(SampleData { left: vec![0.0; 1000], right: None, sample_rate: SR }), takes: Vec::new() };
+    drain(&mut g, &mut gui);
+    play(&mut g, &mut gui, 512, 20, false);
+    for i in 0..40 {
+        let m = Message::new(id::SONG_ADD_PART, &[0], &[i as f32 * 4.0, 4.0, 0.0]);
+        let ((), n) = CountingAlloc::count(|| {
+            g.apply_message(&m);
+            let (mut l, mut r) = ([0.0f32; 512], [0.0f32; 512]);
+            g.process(&mut l, &mut r);
+        });
+        assert_eq!(n, 0, "insert {i}: {n} allocator calls (ALLOC_TRACE=1 for call sites)\n{:?}", CountingAlloc::take_sites());
+        drain(&mut g, &mut gui);
+    }
+}
+
 /// Every message kind the engine knows, applied on a warm engine with a
 /// few index / value patterns (what the editor, bindings and host post
 /// into the audio thread), followed by a block.
