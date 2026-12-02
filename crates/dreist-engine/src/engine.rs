@@ -2782,7 +2782,7 @@ fn load_engine(e: &dreist_formats::Engine, samples: &Path, sr: f32, solo_eng: bo
         pitch: row(n, "Pitch", 0.5),
         aux: aux_rows(n),
         sends: Default::default(),
-        mix: Mixable::new(n.f32("Gain").unwrap_or(EngineParam::Gain.default_value()), n.f32("Pan").unwrap_or(0.5)),
+        mix: Mixable::new(n.f32("Gain").unwrap_or(EngineParam::Gain.default_value()).clamp(0.0, 1.0), n.f32("Pan").unwrap_or(0.5).clamp(0.0, 1.0)),
         muted: false,
         fx: FxChain::from_node(n.children_of("EffectChain").next(), sr),
         route: Route::of(n),

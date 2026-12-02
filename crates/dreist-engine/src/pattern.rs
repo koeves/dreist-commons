@@ -12,6 +12,8 @@ pub const LANES: usize = dreist_formats::params::LANE_COUNT;
 pub const TRACKS: usize = 64;
 /// Patterns per engine.
 pub const PATTERNS: usize = 24;
+/// The most steps a pattern holds (the editor's limit).
+pub const MAX_STEPS: u32 = 1024;
 
 /// Step lanes read by the sequencer.
 pub mod lane {
@@ -180,14 +182,16 @@ impl PatternData {
 
     /// [re:7c1f62] (load).
     pub fn from_node(n: &Node) -> PatternData {
-        let steps = n.u32("PatternSteps").unwrap_or(16).max(1);
+        // The editor's range: a damaged or hostile file must not make every
+        // track allocate billions of steps.
+        let steps = n.u32("PatternSteps").unwrap_or(16).clamp(1, MAX_STEPS);
         let resolution = n.attr("Resolution").map(resolution_index).unwrap_or(8);
         let sync = n.attr("SyncMode").map(SyncMode::from_name).unwrap_or(SyncMode::Slave);
         let mut tracks: Vec<TrackData> = (0..TRACKS).map(|_| TrackData::empty(steps)).collect();
         for t in n.children_of("Track") {
             let Some(i) = t.index().map(|i| i as usize).filter(|i| *i < TRACKS) else { continue };
             let track = &mut tracks[i];
-            track.length = t.u32("TrackLength").unwrap_or(steps);
+            track.length = t.u32("TrackLength").unwrap_or(steps).min(MAX_STEPS);
             track.mute = t.bool("Mute").unwrap_or(false);
             track.solo = t.bool("Solo").unwrap_or(false);
             for_lanes(t, |name| name.strip_suffix("Rand").and_then(step_lane_index), |l, v| track.rand[l] = v);
@@ -257,7 +261,7 @@ impl Swing {
     pub fn from_node(n: &Node) -> Swing {
         let mut s = Swing { steps: n.u32("NumberOfSteps").unwrap_or(16), ..Swing::default() };
         for (i, v) in s.values.iter_mut().enumerate() {
-            if let Some(x) = n.attr(&format!("S{i}")).or_else(|| n.attr(&format!("Step{i}"))).and_then(|x| x.parse().ok()) {
+            if let Some(x) = n.attr(&format!("S{i}")).or_else(|| n.attr(&format!("Step{i}"))).and_then(|x| x.parse::<f64>().ok()).filter(|x| x.is_finite()) {
                 *v = x;
             }
         }
@@ -437,7 +441,7 @@ impl PatternData {
     /// (`(f + 1) / 2`); a tie of k steps becomes `k·oldStepQN` worth of tied
     /// new steps, the last one's Duration the remaining fraction.
     pub fn convert_timing(&self, steps: u32, resolution: usize) -> PatternData {
-        let steps = steps.clamp(1, 1024);
+        let steps = steps.clamp(1, MAX_STEPS);
         let mut out = PatternData { steps, resolution, sync: self.sync, tracks: Vec::new(), mono: self.mono };
         let old_len = self.length_qn();
         let new_len = out.length_qn();
@@ -504,6 +508,18 @@ impl PatternData {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Out-of-range step counts and non-finite swing values in a file are
+    /// clamped or ignored, not allocated or played.
+    #[test]
+    fn hostile_counts_and_swing_are_bounded() {
+        let pat = Node::parse(r#"<StepPattern PatternSteps="99999999"><Track name="Track0" TrackLength="4294967295" /></StepPattern>"#).unwrap();
+        let p = PatternData::from_node(&pat);
+        assert_eq!(p.steps, MAX_STEPS);
+        assert!(p.tracks.iter().all(|t| t.steps.len() == MAX_STEPS as usize && t.length <= MAX_STEPS));
+        let sw = Swing::from_node(&Node::parse(r#"<Swing NumberOfSteps="16" S0="NaN" S1="inf" S2="0.25" />"#).unwrap());
+        assert_eq!((sw.value(0), sw.value(1), sw.value(2)), (0.0, 0.0, 0.25));
+    }
 
     /// Lane values and their `…Rand` amounts parse by name; unknown names,
     /// bad numbers and repeated attributes (the first one counts) are
