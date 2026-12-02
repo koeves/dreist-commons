@@ -39,9 +39,23 @@ pub struct Modulated {
     pub macros: Vec<(u32, f32)>,
 }
 
+/// The deepest element nesting [`Node::parse`] accepts (documents nest a
+/// handful of levels).
+pub const MAX_DEPTH: usize = 256;
+
 impl Node {
     pub fn parse(text: &str) -> Result<Node, Error> {
         let doc = roxmltree::Document::parse(text)?;
+        // Building the tree recurses once per level: a damaged or hostile
+        // file nested thousands deep would overflow the stack.
+        let mut depth = vec![0u32; doc.descendants().count()];
+        for e in doc.descendants().filter(|n| n.is_element()) {
+            let d = e.parent().map_or(0, |p| depth[p.id().get_usize()]) + 1;
+            if d as usize > MAX_DEPTH {
+                return Err(Error::Structure(format!("elements nested deeper than {MAX_DEPTH}")));
+            }
+            depth[e.id().get_usize()] = d;
+        }
         Ok(Self::from_xml(doc.root_element()))
     }
 
@@ -261,6 +275,14 @@ mod g16_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deep_nesting_is_an_error_not_a_stack_overflow() {
+        let deep = |n: usize| format!("{}{}", "<a>".repeat(n), "</a>".repeat(n));
+        assert!(Node::parse(&deep(MAX_DEPTH)).is_ok());
+        assert!(matches!(Node::parse(&deep(MAX_DEPTH + 1)), Err(Error::Structure(_))));
+        assert!(Node::parse(&deep(200_000)).is_err());
+    }
 
     #[test]
     fn f32_reads_finite_numbers_only() {

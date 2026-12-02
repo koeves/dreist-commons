@@ -372,22 +372,27 @@ pub fn read(bytes: &[u8]) -> Option<Vec<Vec<Event>>> {
         return None;
     }
     let ppq = division as f64;
-    let mut pos = 8 + hlen;
+    let mut pos = 8usize.saturating_add(hlen);
     let mut tracks = Vec::new();
-    while pos + 8 <= bytes.len() {
+    while pos.saturating_add(8) <= bytes.len() {
         let len = be32(pos + 4) as usize;
         let id = &bytes[pos..pos + 4];
-        let body = bytes.get(pos + 8..(pos + 8 + len).min(bytes.len()))?;
-        pos += 8 + len;
+        let end = (pos + 8).saturating_add(len).min(bytes.len());
+        let body = bytes.get(pos + 8..end)?;
+        pos = (pos + 8).saturating_add(len);
         if id != b"MTrk" {
             continue;
         }
         let mut evs = Vec::new();
         let mut open: Vec<(u8, u8, f64, u8)> = Vec::new();
         let (mut i, mut tick, mut status) = (0usize, 0u64, 0u8);
+        // A variable-length quantity has at most 4 bytes; skipped lengths
+        // saturate, so a damaged file ends the track instead of wrapping
+        // the read position back to its start.
         let varlen = |i: &mut usize| -> u64 {
             let mut v = 0u64;
-            while *i < body.len() {
+            let end = (*i + 4).min(body.len());
+            while *i < end {
                 let b = body[*i];
                 *i += 1;
                 v = (v << 7) | (b & 0x7f) as u64;
@@ -414,11 +419,11 @@ pub fn read(bytes: &[u8]) -> Option<Vec<Vec<Event>>> {
                     let _kind = *body.get(i)?;
                     i += 1;
                     let l = varlen(&mut i) as usize;
-                    i += l;
+                    i = i.saturating_add(l);
                 }
                 0xf0 | 0xf7 => {
                     let l = varlen(&mut i) as usize;
-                    i += l;
+                    i = i.saturating_add(l);
                 }
                 _ => {
                     let n = if matches!(b & 0xf0, 0xc0 | 0xd0) { 1 } else { 2 };
@@ -777,6 +782,19 @@ mod tests {
         }
         assert!(back.tracks[5].steps[6].on);
         assert!(!back.tracks[2].steps[1].on);
+    }
+
+    #[test]
+    fn damaged_lengths_end_the_read() {
+        // A SysEx whose ten-byte length is 2^64 - 12 (back to the track's
+        // start), and a chunk length near the end of the address space:
+        // both used to wrap the read position and loop forever.
+        let mut f = b"MThd\0\0\0\x06\0\0\0\x01\0\x60MTrk\0\0\0\x10".to_vec();
+        f.extend([0, 0xf0, 0x81, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x74, 0, 0xff, 0x2f, 0]);
+        assert!(read(&f).is_some());
+        let mut g = b"MThd\0\0\0\x06\0\0\0\x01\0\x60MTrk\xff\xff\xff\xf8".to_vec();
+        g.extend([0, 0xff, 0x2f, 0]);
+        let _ = read(&g);
     }
 
     #[test]
