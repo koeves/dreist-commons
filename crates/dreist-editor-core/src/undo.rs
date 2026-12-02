@@ -14,6 +14,10 @@ pub struct History {
     stroke_recorded: bool,
     /// The last event was part of a gesture.
     in_gesture: bool,
+    /// The document changed since it was opened or saved.
+    modified: bool,
+    /// How often it was opened or saved.
+    saves: u64,
 }
 
 impl History {
@@ -22,6 +26,7 @@ impl History {
     /// steps.
     pub fn push(&mut self, label: String, before: Node, limit: usize) {
         self.undo.push_back((label, before));
+        self.modified = true;
         while self.undo.len() > limit.max(1) {
             self.undo.pop_front();
         }
@@ -63,6 +68,7 @@ impl History {
             self.redo.push((label, current));
         }
         self.in_gesture = false;
+        self.modified = true;
         Ok(doc)
     }
 
@@ -71,10 +77,41 @@ impl History {
         if redo { self.redo.iter().rev().map(|(l, _)| l.as_str()).collect() } else { self.undo.iter().rev().map(|(l, _)| l.as_str()).collect() }
     }
 
+    /// Drop all steps (the document stays as modified as it was).
     pub fn clear(&mut self) {
         self.undo.clear();
         self.redo.clear();
         self.in_gesture = false;
+    }
+
+    /// The document changed without an undo step (recorded pattern steps).
+    pub fn mark_modified(&mut self) {
+        self.modified = true;
+    }
+
+    /// The document was opened or saved: nothing is unsaved.
+    pub fn mark_saved(&mut self) {
+        self.modified = false;
+        self.saves += 1;
+    }
+
+    /// A count of [`mark_saved`](Self::mark_saved) calls, taken before an
+    /// event for [`settle`](Self::settle).
+    pub fn saves(&self) -> u64 {
+        self.saves
+    }
+
+    /// After an event's step: when the event opened or saved the document
+    /// (`saves` moved on from `since`), its step is not an unsaved change.
+    pub fn settle(&mut self, since: u64) {
+        if self.saves != since {
+            self.modified = false;
+        }
+    }
+
+    /// Whether the document has changes that are not saved.
+    pub fn is_modified(&self) -> bool {
+        self.modified
     }
 }
 
@@ -125,5 +162,35 @@ mod tests {
         assert_eq!(h.labels(true), ["a"]);
         assert_eq!(h.step(true, restored, |_, _| {}).unwrap(), doc(2));
         assert!(h.step(true, doc(3), |_, _| {}).is_err());
+    }
+
+    #[test]
+    fn tracks_unsaved_changes() {
+        let mut h = History::default();
+        assert!(!h.is_modified());
+        h.after_event(false, Some(doc(1)), false, "a".into(), 8);
+        assert!(!h.is_modified(), "no change, nothing unsaved");
+        h.after_event(false, Some(doc(1)), true, "a".into(), 8);
+        assert!(h.is_modified());
+        h.mark_saved();
+        assert!(!h.is_modified());
+        let _ = h.step(false, doc(2), |_, _| {});
+        assert!(h.is_modified(), "undo changes the document");
+        h.mark_saved();
+        h.clear();
+        assert!(!h.is_modified());
+        h.mark_modified();
+        h.clear();
+        assert!(h.is_modified(), "clearing the steps keeps the document's state");
+        // An event that saves (and so changes) the document leaves nothing unsaved.
+        let since = h.saves();
+        h.mark_saved();
+        h.after_event(false, Some(doc(4)), true, "save".into(), 8);
+        h.settle(since);
+        assert!(!h.is_modified());
+        let since = h.saves();
+        h.after_event(false, Some(doc(5)), true, "edit".into(), 8);
+        h.settle(since);
+        assert!(h.is_modified());
     }
 }
