@@ -554,6 +554,22 @@ impl App {
         self.menu_drag_from = (self.v2_controls && self.left_held).then_some(self.press_at);
     }
 
+    /// The modifier keys changed without a pointer move: the transmod
+    /// cursor of the control under the pointer follows option at once
+    /// (not during a drag, which keeps its press's cursor).
+    pub fn modifiers_changed(&mut self) {
+        if self.pressed.is_some() || self.split_drag.is_some() {
+            return;
+        }
+        let (x, y) = self.mouse;
+        let hit = self.hit(x, y);
+        let Some(c) = self.ctrl(&hit).filter(|c| c.enabled) else { return };
+        let (ox, oy) = self.origin(&hit);
+        if let Some(cur) = crate::cursor::transmod(c, x - ox as f32, y - oy as f32, self.mods.alt) {
+            self.cursor = cur;
+        }
+    }
+
     pub fn mouse_move(&mut self, x: f32, y: f32) -> Vec<UiEvent> {
         // Drags change controls: only those repaint.
         if self.pressed.is_some() || self.split_drag.is_some() {
@@ -2342,6 +2358,30 @@ mod tests {
         app.mouse_down(MouseButton::Left);
         app.mouse_move(110.0, 19.0);
         assert!((get(&app, "valueHigh") - 0.9).abs() < 1e-4);
+        app.mouse_up(MouseButton::Left);
+    }
+
+    /// Option pressed or released over a transmod control switches its
+    /// cursor without a pointer move; a drag keeps its press's cursor.
+    #[test]
+    fn option_alone_switches_the_transmod_cursor() {
+        let skin = Skin { dir: "/nonexistent".into(), ours: "/nonexistent".into(), theme: String::new(), styles: crate::style::StyleSheet::new(), cache: Default::default() };
+        let mut knob = Ctrl { class: "CtrlTransmodKnob".into(), name: "K".into(), rect: crate::ctrl::Rect::new(10, 10, 32, 32), visible: true, enabled: true, ..Ctrl::default() };
+        knob.set_attr("editingDepth", "true".into());
+        let root = Ctrl { class: "root".into(), rect: crate::ctrl::Rect::new(0, 0, 100, 100), visible: true, enabled: true, children: vec![knob], ..Ctrl::default() };
+        let mut app = App::new(skin, root);
+        app.mouse_move(26.0, 26.0);
+        assert_eq!(app.cursor, crate::cursor::Cursor::image("TransmodBoth"));
+        app.mods.alt = true;
+        app.modifiers_changed();
+        assert_eq!(app.cursor, crate::cursor::Cursor::image("TransmodPrimary"));
+        app.mods.alt = false;
+        app.modifiers_changed();
+        assert_eq!(app.cursor, crate::cursor::Cursor::image("TransmodBoth"));
+        app.mouse_down(MouseButton::Left);
+        app.mods.alt = true;
+        app.modifiers_changed();
+        assert_eq!(app.cursor, crate::cursor::Cursor::image("TransmodBoth"), "the drag keeps its cursor");
         app.mouse_up(MouseButton::Left);
     }
 
