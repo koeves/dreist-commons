@@ -440,7 +440,20 @@ impl<T: WindowApp> WindowHandler for Handler<T> {
             Event::Mouse(
                 MouseEvent::CursorMoved { modifiers, .. } | MouseEvent::ButtonPressed { modifiers, .. } | MouseEvent::ButtonReleased { modifiers, .. } | MouseEvent::WheelScrolled { modifiers, .. },
             ) => set_mods(self.app.app(), *modifiers),
-            Event::Keyboard(k) => set_mods(self.app.app(), k.modifiers),
+            Event::Keyboard(k) => {
+                // Option alone changes the transmod cursor under the
+                // pointer at once, not at the next move.
+                let alt = self.app.app().mods.alt;
+                set_mods(self.app.app(), k.modifiers);
+                // X11 reports the state from before the key itself.
+                if k.key == keyboard_types::Key::Alt {
+                    self.app.app().mods.alt = k.state == keyboard_types::KeyState::Down;
+                }
+                if self.app.app().mods.alt != alt {
+                    self.app.app().modifiers_changed();
+                    self.apply_cursor(window);
+                }
+            }
             _ => {}
         }
         match event {
