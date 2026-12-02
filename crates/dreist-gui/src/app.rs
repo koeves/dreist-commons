@@ -883,9 +883,11 @@ impl App {
                 } else if base_part || !depth {
                     self.v2_set(path, (v0 + d).clamp(0.0, 1.0), base_part, &mut out);
                 } else {
-                    // The modulation end moves; knobs snap it onto the base.
+                    // The modulation end moves and snaps onto the base, so
+                    // a drag back to the base clears the depth (the
+                    // original snaps only on knobs).
                     let base = c.attr_f32("baseValue", 0.0);
-                    let snap = (class == "CtrlTransmodKnob").then_some(fine);
+                    let snap = Some(fine);
                     let dep = v2::depth_after(base, v0 * 2.0 - 1.0, d, snap);
                     self.v2_set(path, (dep + 1.0) / 2.0, false, &mut out);
                 }
@@ -2701,6 +2703,28 @@ mod tests {
         assert_eq!(app.ctrl(&[0]).unwrap().attr("dragPart"), Some("primary"));
         app.mouse_move(30.0, 221.0);
         assert_eq!(app.ctrl(&[0]).unwrap().attr("dragPart"), None);
+    }
+
+    /// A transmod slider's depth drag sticks at the base like a knob's, so
+    /// dragging the end back to the base clears the modulation.
+    #[test]
+    fn v2_transmod_slider_depth_snaps_to_the_base() {
+        let mut s = v2_ctrl("CtrlTransmodSlider", "S", crate::ctrl::Rect::new(10, 10, 16, 132), 0.65);
+        s.set_attr("editingDepth", "true".into());
+        s.set_attr("baseValue", "0.5".into());
+        let mut app = v2_app(vec![s]);
+        // The strip (right 4 px) edits the depth: end 0.8, 120 px of travel.
+        app.mouse_move(24.0, 60.0);
+        app.mouse_down(MouseButton::Left);
+        // 0.3 down: the end reaches the base, the depth is 0.
+        assert_eq!(last_value(&app.mouse_move(24.0, 96.0)), Some(0.5));
+        // 0.1 further it still sticks.
+        assert_eq!(last_value(&app.mouse_move(24.0, 108.0)), None);
+        assert_eq!(app.ctrl(&[0]).unwrap().value, 0.5);
+        // Past the zone it lags the pointer by 0.1: end 0.4, depth −0.1.
+        let v = last_value(&app.mouse_move(24.0, 120.0)).unwrap();
+        assert!((v - 0.45).abs() < 1e-5, "{v}");
+        app.mouse_up(MouseButton::Left);
     }
 
     #[test]
