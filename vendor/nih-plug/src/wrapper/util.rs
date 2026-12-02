@@ -55,6 +55,25 @@ pub fn catch_gui_panic<T>(call: &str, fallback: T, f: impl FnOnce() -> T) -> T {
     }
 }
 
+/// Run a host->plugin call that touches the plugin's state (processing, activation, state
+/// load/save), returning `None` if it panics. An unwinding panic across the `extern "C"` boundary
+/// aborts the whole host, so the wrappers mark the instance as failed instead and output silence
+/// from then on. The panic itself has already been logged by the panic hook.
+pub fn catch_process_panic<T>(call: &str, f: impl FnOnce() -> T) -> Option<T> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(value) => Some(value),
+        Err(payload) => {
+            let msg = payload
+                .downcast_ref::<&'static str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("Box<Any>");
+            nih_error!("{call} panicked, the plugin outputs silence from now on: {msg}");
+            None
+        }
+    }
+}
+
 /// A Rabin fingerprint based string hash for parameter ID strings.
 pub fn hash_param_id(id: &str) -> u32 {
     let mut hash: u32 = 0;
