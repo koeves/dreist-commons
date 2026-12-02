@@ -304,6 +304,7 @@ mod tests {
 
     #[test]
     fn a_session_exports_its_log_without_the_users_paths() {
+        let _t = super::super::THREAD_TEST.lock().unwrap_or_else(|e| e.into_inner());
         let home = std::env::var("HOME").unwrap_or_default();
         super::super::start("Diagtest", "1.2.3", vec![("note".into(), Value::from(format!("{home}/private/song.geist")))]);
         super::super::audio(vec![("format".into(), "CLAP".into()), ("host".into(), "Some Host".into()), ("rate".into(), 48_000.0f32.into()), ("max_block".into(), 512u32.into())]);
