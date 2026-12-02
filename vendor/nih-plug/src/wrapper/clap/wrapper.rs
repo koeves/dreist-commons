@@ -93,8 +93,8 @@ use crate::wrapper::clap::util::{read_stream, read_stream_exact, write_stream};
 use crate::wrapper::state::{self, PluginState};
 use crate::wrapper::util::buffer_management::{BufferManager, ChannelPointers};
 use crate::wrapper::util::{
-    catch_gui_panic, clamp_input_event_timing, clamp_output_event_timing, hash_param_id,
-    process_wrapper, strlcpy,
+    catch_gui_panic, catch_process_panic, clamp_input_event_timing, clamp_output_event_timing,
+    hash_param_id, process_wrapper, strlcpy,
 };
 
 /// How many output parameter changes we can store in our output parameter change queue. Storing
@@ -127,6 +127,9 @@ pub struct Wrapper<P: ClapPlugin> {
     editor_scaling_factor: AtomicF32,
 
     is_processing: AtomicBool,
+    /// Set once a call into the plugin panicked ([`catch_process_panic()`]): its state may be
+    /// broken, so it outputs silence from then on instead of running again.
+    panicked: AtomicBool,
     /// The current IO configuration, modified through the `clap_plugin_audio_ports_config`
     /// extension. Initialized to the plugin's first audio IO configuration.
     current_audio_io_layout: AtomicCell<AudioIOLayout>,
@@ -545,6 +548,7 @@ impl<P: ClapPlugin> Wrapper<P> {
             editor_scaling_factor: AtomicF32::new(1.0),
 
             is_processing: AtomicBool::new(false),
+            panicked: AtomicBool::new(false),
             current_audio_io_layout: AtomicCell::new(
                 P::AUDIO_IO_LAYOUTS.first().copied().unwrap_or_default(),
             ),
@@ -1901,7 +1905,13 @@ impl<P: ClapPlugin> Wrapper<P> {
         // NOTE: This needs to be dropped after the `plugin` lock to avoid deadlocks
         let mut init_context = wrapper.make_init_context();
         let mut plugin = wrapper.plugin.lock();
-        if plugin.initialize(&audio_io_layout, &buffer_config, &mut init_context) {
+        let initialized = catch_process_panic("clap_plugin::activate", || {
+            plugin.initialize(&audio_io_layout, &buffer_config, &mut init_context)
+        });
+        if initialized.is_none() {
+            wrapper.panicked.store(true, Ordering::SeqCst);
+        }
+        if initialized == Some(true) {
             // NOTE: `Plugin::reset()` is called in `clap_plugin::start_processing()` instead of in
             //       this function
 
@@ -1938,7 +1948,13 @@ impl<P: ClapPlugin> Wrapper<P> {
 
         // To be consistent with the VST3 wrapper, we'll also reset the buffers here in addition to
         // the dedicated `reset()` function.
-        process_wrapper(|| wrapper.plugin.lock().reset());
+        if catch_process_panic("clap_plugin::reset", || {
+            process_wrapper(|| wrapper.plugin.lock().reset())
+        })
+        .is_none()
+        {
+            wrapper.panicked.store(true, Ordering::SeqCst);
+        }
 
         true
     }
@@ -1954,7 +1970,13 @@ impl<P: ClapPlugin> Wrapper<P> {
         check_null_ptr!((), plugin, (*plugin).plugin_data);
         let wrapper = &*((*plugin).plugin_data as *const Self);
 
-        process_wrapper(|| wrapper.plugin.lock().reset());
+        if catch_process_panic("clap_plugin::reset", || {
+            process_wrapper(|| wrapper.plugin.lock().reset())
+        })
+        .is_none()
+        {
+            wrapper.panicked.store(true, Ordering::SeqCst);
+        }
     }
 
     unsafe extern "C" fn process(
@@ -1962,6 +1984,49 @@ impl<P: ClapPlugin> Wrapper<P> {
         process: *const clap_process,
     ) -> clap_process_status {
         check_null_ptr!(CLAP_PROCESS_ERROR, plugin, (*plugin).plugin_data, process);
+        let wrapper = &*((*plugin).plugin_data as *const Self);
+
+        if !wrapper.panicked.load(Ordering::Relaxed) {
+            if let Some(status) = catch_process_panic("clap_plugin::process", || {
+                Self::process_unguarded(plugin, process)
+            }) {
+                return status;
+            }
+            wrapper.panicked.store(true, Ordering::SeqCst);
+        }
+
+        // A plugin that panicked outputs silence
+        let process = &*process;
+        if !process.audio_outputs.is_null() {
+            let outputs = std::slice::from_raw_parts(
+                process.audio_outputs,
+                process.audio_outputs_count as usize,
+            );
+            for buffer in outputs {
+                if !buffer.data32.is_null() {
+                    let channels =
+                        std::slice::from_raw_parts(buffer.data32, buffer.channel_count as usize);
+                    for &channel in channels.iter().filter(|c| !c.is_null()) {
+                        std::ptr::write_bytes(channel, 0, process.frames_count as usize);
+                    }
+                }
+                if !buffer.data64.is_null() {
+                    let channels =
+                        std::slice::from_raw_parts(buffer.data64, buffer.channel_count as usize);
+                    for &channel in channels.iter().filter(|c| !c.is_null()) {
+                        std::ptr::write_bytes(channel, 0, process.frames_count as usize);
+                    }
+                }
+            }
+        }
+
+        CLAP_PROCESS_CONTINUE
+    }
+
+    unsafe fn process_unguarded(
+        plugin: *const clap_plugin,
+        process: *const clap_process,
+    ) -> clap_process_status {
         let wrapper = &*((*plugin).plugin_data as *const Self);
 
         // Panic on allocations if the `assert_process_allocs` feature has been enabled, and make
@@ -3147,6 +3212,24 @@ impl<P: ClapPlugin> Wrapper<P> {
         plugin: *const clap_plugin,
         stream: *const clap_ostream,
     ) -> bool {
+        check_null_ptr!(false, plugin, (*plugin).plugin_data);
+        let wrapper = &*((*plugin).plugin_data as *const Self);
+        if wrapper.panicked.load(Ordering::Relaxed) {
+            return false;
+        }
+        catch_process_panic("clap_plugin_state::save", || {
+            Self::ext_state_save_unguarded(plugin, stream)
+        })
+        .unwrap_or_else(|| {
+            wrapper.panicked.store(true, Ordering::SeqCst);
+            false
+        })
+    }
+
+    unsafe fn ext_state_save_unguarded(
+        plugin: *const clap_plugin,
+        stream: *const clap_ostream,
+    ) -> bool {
         check_null_ptr!(false, plugin, (*plugin).plugin_data, stream);
         let wrapper = &*((*plugin).plugin_data as *const Self);
 
@@ -3184,6 +3267,24 @@ impl<P: ClapPlugin> Wrapper<P> {
     }
 
     unsafe extern "C" fn ext_state_load(
+        plugin: *const clap_plugin,
+        stream: *const clap_istream,
+    ) -> bool {
+        check_null_ptr!(false, plugin, (*plugin).plugin_data);
+        let wrapper = &*((*plugin).plugin_data as *const Self);
+        if wrapper.panicked.load(Ordering::Relaxed) {
+            return false;
+        }
+        catch_process_panic("clap_plugin_state::load", || {
+            Self::ext_state_load_unguarded(plugin, stream)
+        })
+        .unwrap_or_else(|| {
+            wrapper.panicked.store(true, Ordering::SeqCst);
+            false
+        })
+    }
+
+    unsafe fn ext_state_load_unguarded(
         plugin: *const clap_plugin,
         stream: *const clap_istream,
     ) -> bool {
@@ -3275,5 +3376,148 @@ unsafe fn query_host_extension<T>(
         Some(ClapPtr::new(extension_ptr as *const T))
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod panic_tests {
+    //! A plugin that panics while processing outputs silence instead of unwinding into the host
+    //! (which aborts it).
+    use super::*;
+    use crate::prelude::*;
+    use clap_sys::audio_buffer::clap_audio_buffer;
+    use clap_sys::events::{clap_input_events, clap_output_events};
+    use clap_sys::version::CLAP_VERSION;
+    use std::sync::atomic::AtomicUsize;
+
+    static PROCESS_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+    #[derive(Default)]
+    struct Panicky;
+
+    struct NoParams;
+    unsafe impl Params for NoParams {
+        fn param_map(&self) -> Vec<(String, ParamPtr, String)> {
+            Vec::new()
+        }
+    }
+
+    impl Plugin for Panicky {
+        const NAME: &'static str = "Panicky";
+        const VENDOR: &'static str = "Test";
+        const URL: &'static str = "";
+        const EMAIL: &'static str = "";
+        const VERSION: &'static str = "0.0.0";
+        const AUDIO_IO_LAYOUTS: &'static [AudioIOLayout] = &[AudioIOLayout {
+            main_input_channels: None,
+            main_output_channels: NonZeroU32::new(2),
+            ..AudioIOLayout::const_default()
+        }];
+        type SysExMessage = ();
+        type BackgroundTask = ();
+
+        fn params(&self) -> Arc<dyn Params> {
+            Arc::new(NoParams)
+        }
+
+        fn process(
+            &mut self,
+            _buffer: &mut Buffer,
+            _aux: &mut AuxiliaryBuffers,
+            _context: &mut impl ProcessContext<Self>,
+        ) -> ProcessStatus {
+            PROCESS_CALLS.fetch_add(1, Ordering::SeqCst);
+            panic!("test panic in process");
+        }
+    }
+
+    impl ClapPlugin for Panicky {
+        const CLAP_ID: &'static str = "test.panicky";
+        const CLAP_DESCRIPTION: Option<&'static str> = None;
+        const CLAP_MANUAL_URL: Option<&'static str> = None;
+        const CLAP_SUPPORT_URL: Option<&'static str> = None;
+        const CLAP_FEATURES: &'static [ClapFeature] = &[ClapFeature::Instrument];
+    }
+
+    unsafe extern "C" fn no_extension(_: *const clap_host, _: *const c_char) -> *const c_void {
+        std::ptr::null()
+    }
+    unsafe extern "C" fn no_op(_: *const clap_host) {}
+    unsafe extern "C" fn no_events(_: *const clap_input_events) -> u32 {
+        0
+    }
+    unsafe extern "C" fn no_push(
+        _: *const clap_output_events,
+        _: *const clap_sys::events::clap_event_header,
+    ) -> bool {
+        false
+    }
+
+    #[test]
+    fn a_panic_in_process_outputs_silence() {
+        let host = Box::leak(Box::new(clap_host {
+            clap_version: CLAP_VERSION,
+            host_data: std::ptr::null_mut(),
+            name: c"test".as_ptr(),
+            vendor: c"test".as_ptr(),
+            url: c"".as_ptr(),
+            version: c"0".as_ptr(),
+            get_extension: Some(no_extension),
+            request_restart: Some(no_op),
+            request_process: Some(no_op),
+            request_callback: Some(no_op),
+        }));
+        unsafe {
+            let wrapper = Wrapper::<Panicky>::new(host);
+            let plugin = wrapper.clap_plugin.as_ptr() as *const clap_plugin;
+            assert!(Wrapper::<Panicky>::init(plugin));
+            assert!(Wrapper::<Panicky>::activate(plugin, 44100.0, 1, 64));
+            assert!(Wrapper::<Panicky>::start_processing(plugin));
+
+            let (mut left, mut right) = (vec![1.0f32; 64], vec![1.0f32; 64]);
+            let mut channels = [left.as_mut_ptr(), right.as_mut_ptr()];
+            let mut output = clap_audio_buffer {
+                data32: channels.as_mut_ptr(),
+                data64: std::ptr::null_mut(),
+                channel_count: 2,
+                latency: 0,
+                constant_mask: 0,
+            };
+            let in_events = clap_input_events {
+                ctx: std::ptr::null_mut(),
+                size: Some(no_events),
+                get: None,
+            };
+            let out_events = clap_output_events {
+                ctx: std::ptr::null_mut(),
+                try_push: Some(no_push),
+            };
+            let process = clap_process {
+                steady_time: 0,
+                frames_count: 64,
+                transport: std::ptr::null(),
+                audio_inputs: std::ptr::null(),
+                audio_outputs: &mut output,
+                audio_inputs_count: 0,
+                audio_outputs_count: 1,
+                in_events: &in_events,
+                out_events: &out_events,
+            };
+
+            for _ in 0..3 {
+                left.fill(1.0);
+                right.fill(1.0);
+                assert_eq!(
+                    Wrapper::<Panicky>::process(plugin, &process),
+                    CLAP_PROCESS_CONTINUE
+                );
+                assert!(left.iter().chain(&right).all(|s| *s == 0.0));
+            }
+            // The plugin ran once: after the panic it is not called again.
+            assert_eq!(PROCESS_CALLS.load(Ordering::SeqCst), 1);
+
+            Wrapper::<Panicky>::stop_processing(plugin);
+            Wrapper::<Panicky>::deactivate(plugin);
+        }
     }
 }
