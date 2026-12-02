@@ -1873,10 +1873,12 @@ impl Dreist {
                     // mean output, unipolar or bipolar as the source is.
                     let (avg, g) = (m.last_output, m.gain(&hm));
                     out.mod_out[k] = if self.host.unipolar[src::SLOT1 + k] { g * avg } else { ((avg + avg - 1.0) * g + 1.0) * 0.5 };
+                    out.mod_phase[k] = m.phase().unwrap_or(-1.0);
                 }
                 None => {
                     out.mod_params[k] = [-1.0; crate::modulation::MAX_PARAMS];
                     out.mod_out[k] = 0.0;
+                    out.mod_phase[k] = -1.0;
                 }
             }
         }
@@ -2310,9 +2312,15 @@ impl Dreist {
             let s = self.voices[i].slot;
             (s.engine, s.pad, s.layer, i)
         });
+        // The layer's newest playing voice so far (index, id).
+        let mut newest: Option<(usize, u32)> = None;
         for (k, &vi) in order.iter().enumerate() {
             self.run_voice(vi, n);
             let s = self.voices[vi].slot;
+            let v = &self.voices[vi];
+            if v.state == VoiceState::Playing && newest.is_none_or(|(_, id)| self.counter.wrapping_sub(v.id) < self.counter.wrapping_sub(id)) {
+                newest = Some((vi, v.id));
+            }
             let next = order.get(k + 1).map(|&j| self.voices[j].slot);
             let (layer_end, pad_end, engine_end) = match next {
                 None => (true, true, true),
@@ -2322,11 +2330,15 @@ impl Dreist {
             };
             let m = *self.voices[vi].voice.modulation();
             if layer_end {
-                // [re:b1312e]: the last voice of the layer in the order
-                // reports its modulated parameters (on the viewed pad).
-                if self.live.viewed == (s.engine as usize, s.pad as usize) {
-                    if let Some(lp) = self.live.layer_params_mut(s.engine as usize, s.pad as usize, s.layer as usize) {
-                        self.voices[vi].voice.live_params(lp);
+                // [re:b1312e]: the layer's newest playing voice reports its
+                // modulated parameters (on the viewed pad). Not simply the
+                // last in the order: finished voices whose effect tails
+                // still run keep their last values and can sit there.
+                if let Some((nv, _)) = newest.take() {
+                    if self.live.viewed == (s.engine as usize, s.pad as usize) {
+                        if let Some(lp) = self.live.layer_params_mut(s.engine as usize, s.pad as usize, s.layer as usize) {
+                            self.voices[nv].voice.live_params(lp);
+                        }
                     }
                 }
                 self.layer_stage(vi, s, &m, out_l, out_r);
@@ -2993,6 +3005,46 @@ mod tests {
         assert!(outs.len() > 5, "the output moves: {outs:?}");
         assert!(snap.mod_out[0] >= 0.0 && snap.mod_out[0] <= 1.0);
         assert_eq!(snap.mod_params[1][0], -1.0, "empty slot");
+        assert!((0.0..1.0).contains(&snap.mod_phase[0]), "the LFO's phase: {}", snap.mod_phase[0]);
+        assert_eq!(snap.mod_phase[1], -1.0);
+    }
+
+    /// The live layer values keep following the modulation once the voice
+    /// pool is full of finished voices (effect tails): the newest playing
+    /// voice reports, not the last finished one.
+    #[test]
+    fn live_values_follow_a_full_voice_pool() {
+        use dreist_formats::LayerParam;
+        let dir = std::env::temp_dir().join(format!("dreist-livepool-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wav = dir.join("tone.wav");
+        let tone: Vec<f32> = (0..44100).map(|i| (i as f32 * 0.05).sin() * 0.5).collect();
+        crate::write_wav(&wav, 44_100, &tone, &tone).unwrap();
+        let cut = super::doc::attr_name(LayerParam::FilterCutoff.name(), crate::modulation::src::SLOT1).unwrap();
+        let xml = format!(
+            r#"<root version="3000"><Modulator name="Modulator0" Type="LFO" Rate_ActualParameter="0.7" /><Engine name="Engine0"><Pad name="Pad0"><Layer name="Layer0" version="3300" AudioFileName="{}" FilterCutoff="0.5" {cut}="0.5" /></Pad></Engine></root>"#,
+            wav.display()
+        );
+        let doc = dreist_formats::Node::parse(&xml).unwrap();
+        let mut g = Dreist::from_document(&doc, &dir, 44_100.0, RenderOptions::default(), &mut Default::default()).unwrap();
+        let (mut l, mut r) = (vec![0.0; 256], vec![0.0; 256]);
+        let mut snap = crate::livemod::LiveSnapshot::default();
+        let view = crate::livemod::LiveView { engine: 0, pad: 0, fx: None };
+        let mut late = std::collections::BTreeSet::new();
+        // A note every 21 blocks: after ~128 notes the pool holds only
+        // finished voices and the newest note.
+        for b in 0..4000 {
+            if b % 21 == 0 {
+                g.pad_hit(0, 0, 100, 0);
+            }
+            g.process(&mut l, &mut r);
+            g.fill_live(view, &mut snap);
+            if b >= 3000 {
+                late.insert((snap.layers[0][LayerParam::FilterCutoff as usize] * 1000.0) as i32);
+            }
+        }
+        assert!(g.voices.iter().filter(|v| v.state == dreist_dsp::voices::VoiceState::Tail).count() > 100, "the pool filled with finished voices");
+        assert!(late.len() > 20, "the cutoff still follows the LFO: {late:?}");
     }
 
     /// [re:b1312e] [re:169cd6]: the live layer values start at −1, follow

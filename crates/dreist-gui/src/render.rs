@@ -1884,7 +1884,10 @@ impl<'s> Renderer<'s> {
     /// across the whole width and a strip-wide disc on the strip
     /// (colHandleBorder, colHandleFill inset round(ceil(w / 8) / 2)). Then
     /// the handle ([re:bf1a22]) and, for a modulated parameter
-    /// (`modulated`), a 1 px opaque colDepth frame inset 1.
+    /// (`modulated`), a 1 px opaque colDepth frame on the outer edge, so it
+    /// lines up with the depth zone (the original insets it by 1, which
+    /// leaves it inside the track on the left and inside the strip on the
+    /// right).
     fn transmod_slider_layers(&self, p: &mut Painter, c: &Ctrl, main_x: f32, strip: RectF, hs: f32) {
         let st = self.style(c);
         let s = self.styles;
@@ -1920,7 +1923,7 @@ impl<'s> Renderer<'s> {
         p.fill_ellipse(r.inset((w * 0.125).ceil()), dot);
         if c.attr_bool("modulated", false) {
             let d = s.colour(st, "colDepth", std_col("StandardControlHighlight"));
-            p.stroke_rect(RectF::new(1.5, 1.5, w - 3.0, h - 3.0), Colour { a: 255, ..d }, 1.0);
+            p.stroke_rect(RectF::new(0.5, 0.5, w - 1.0, h - 1.0), Colour { a: 255, ..d }, 1.0);
         }
     }
 
