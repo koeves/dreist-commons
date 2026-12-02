@@ -1704,10 +1704,11 @@ impl<'s> Renderer<'s> {
     /// 2. while a source is selected, the depth zone ([re:5d0d8e]) md / 2 + t
     ///    wide from the edge in colDepth: base .. base + depth, or with a
     ///    bipolar source (`polar`) the mirrored range around the base;
-    /// 3. the live position (`modPosition`, else the base value; panels
-    ///    set it every tick from the parameter's current transmod value
-    ///    [re:55a64c]): a 10° mark at 110 + 310·pos in colModulationPos,
-    ///    max(.3·md, 1) wide at the edge;
+    /// 3. on a modulated parameter (`modulated`), the live position
+    ///    (`modPosition`, else the base value; panels set it every tick
+    ///    from the parameter's current transmod value [re:55a64c]): a 10°
+    ///    mark at 110 + 310·pos in colModulationPos, max(.3·md, 1) wide at
+    ///    the edge;
     /// 4. while a source is selected, the depth handles ([re:2a7c51]): a
     ///    2 px line in colHandleBorder from the track's inner edge to the
     ///    rim at each zone end and (knobs over 32 px) a dot (md / 2 + t / 2)
@@ -1765,8 +1766,9 @@ impl<'s> Renderer<'s> {
             return;
         }
         // 3: live modulation position (without a `modPosition`, the base
-        // value: what an unmodulated parameter's panel reports).
-        {
+        // value), only on a modulated parameter: the original draws it on
+        // every knob, where an unplayed layer's mark sits at 0.
+        if c.attr_bool("modulated", false) {
             let pos = c.attr("modPosition").and_then(|v| v.trim().parse::<f32>().ok()).unwrap_or(base);
             let tm = (md * 0.3).max(1.0);
             let col = s.colour(st, "colModulationPos", std_col("Red"));
@@ -1864,8 +1866,13 @@ impl<'s> Renderer<'s> {
     /// [re:108df2]: the live modulation mark of a transmod slider, drawn
     /// before the handle: a full-width bar floor(hs / 4) tall from the
     /// handle centre at the live position (`modPosition`, else the base
-    /// value), in colModulationPos.
+    /// value), in colModulationPos. Only on a modulated parameter (the
+    /// original draws it on every slider, where an unplayed layer's mark
+    /// sits at 0 over the strip).
     fn transmod_slider_mark(&self, p: &mut Painter, c: &Ctrl, base: f32, hs: f32) {
+        if !c.attr_bool("modulated", false) {
+            return;
+        }
         let st = self.style(c);
         let (w, h) = (c.rect.w as f32, c.rect.h as f32);
         let pos = c.attr("modPosition").and_then(|v| v.trim().parse::<f32>().ok()).unwrap_or(base).clamp(0.0, 1.0);
@@ -2935,6 +2942,8 @@ mod tests {
         let s = sheet(&[("T", "CtrlTransmodStyle", tm)]);
         let mut c = ctrl("CtrlTransmodSlider", "T", 20, 100, &[("realModDim", "0.3"), ("modPosition", "0.1")]);
         c.value = 0.9;
+        assert_ne!(px(&draw(&s, &c), 20, 17, 85), [255, 0, 0], "no mark on an unmodulated slider");
+        c.set_attr("modulated", "true".into());
         let px = draw(&s, &c);
         let at = |x: usize, y: usize| px[(y * 20 + x) * 4..(y * 20 + x) * 4 + 3].to_vec();
         // hs = 14, the bar at 7 + trunc(0.9 · 86) = 84, 3 px tall, across
@@ -3830,12 +3839,15 @@ mod tests {
         let yellow = |px: &[u8]| px.chunks(4).filter(|p| p[0] > 200 && p[1] > 200 && p[2] < 60).count();
         let mut c = ctrl("CtrlTransmodKnob", "T", 60, 60, &[]);
         c.value = 0.5;
+        assert_eq!(yellow(&draw(&s, &c)), 0, "no mark on an unmodulated knob");
+        c.set_attr("modulated", "true".into());
         let at_value = draw(&s, &c);
         assert!(yellow(&at_value) > 0, "the mark at the value");
-        // The mark at 270° (top centre) for 0.5: 115 + 310 · .5.
-        assert_eq!(px(&at_value, 60, 30, 1), [255, 255, 0]);
+        // The mark at 270° (top centre) for 0.5: 115 + 310 · .5, inside
+        // the modulated circle at the rim.
+        assert_eq!(px(&at_value, 60, 30, 3), [255, 255, 0]);
         c.set_attr("modPosition", "0".into());
-        assert_ne!(px(&draw(&s, &c), 60, 30, 1), [255, 255, 0], "a given position wins");
+        assert_ne!(px(&draw(&s, &c), 60, 30, 3), [255, 255, 0], "a given position wins");
     }
 
     #[test]
