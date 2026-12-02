@@ -29,8 +29,10 @@ on:
         type: boolean
         default: false
 
+# Read-only by default: only the publishing job writes (builds and tests
+# run third-party code).
 permissions:
-  contents: write
+  contents: read
 
 env:
   TAG: ${{ inputs.tag || github.ref_name }}
@@ -52,6 +54,8 @@ jobs:
     # since the previous tag (.github/release/notes.sh, cliff.toml).
     needs: [commits, ci]
     if: inputs.upload || (github.event_name == 'push' && github.ref_type == 'tag')
+    permissions:
+      contents: write
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
