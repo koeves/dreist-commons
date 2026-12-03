@@ -169,8 +169,30 @@ fn check<H: Harness>(h: &mut H, what: &str, walk: &Walk, report: &mut Report) {
     let full = h.render(walk.scale);
     report.frames += 1;
     if let Some((x0, y0, x1, y1, n)) = diff_box(&partial, &full, walk.tolerance) {
-        report.failures.push(format!("{what}: {n} pixels stale in ({x0},{y0})-({x1},{y1}) (device px), repainted {damage:?}"));
+        let (cx, cy) = (((x0 + x1) / 2) as f32 / walk.scale, ((y0 + y1) / 2) as f32 / walk.scale);
+        let under = controls_at(h.app(), cx as i32, cy as i32);
+        report.failures.push(format!("{what}: {n} pixels stale in ({x0},{y0})-({x1},{y1}) (device px) over [{under}], repainted {damage:?}"));
     }
+}
+
+/// The visible controls under a point (root coordinates), outermost first.
+fn controls_at(app: &App, x: i32, y: i32) -> String {
+    fn walk(app: &App, c: &crate::ctrl::Ctrl, path: &mut Vec<usize>, x: i32, y: i32, out: &mut Vec<String>) {
+        for (i, ch) in c.children.iter().enumerate() {
+            path.push(i);
+            if ch.visible {
+                let r = app.abs_rect(path);
+                if r.x <= x && x < r.x + r.w && r.y <= y && y < r.y + r.h && !(ch.name.is_empty() && ch.overload.is_empty()) {
+                    out.push(format!("{} {} {:?}", if ch.overload.is_empty() { &ch.name } else { &ch.overload }, ch.class, (r.x, r.y, r.w, r.h)));
+                }
+                walk(app, ch, path, x, y, out);
+            }
+            path.pop();
+        }
+    }
+    let mut out = Vec::new();
+    walk(app, &app.root, &mut Vec::new(), x, y, &mut out);
+    out.join(", ")
 }
 
 /// An open menu's place and width.
