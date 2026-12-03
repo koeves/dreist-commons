@@ -235,7 +235,7 @@ impl Ctrl {
     pub fn draw_hash(&self) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut h = FxHasher::default();
-        (&self.class, &self.name, &self.overload, &self.style, &self.text, self.id).hash(&mut h);
+        (&self.class, &self.name, &self.overload, &self.display_name, &self.style, &self.text, self.id).hash(&mut h);
         (self.rect.x, self.rect.y, self.rect.w, self.rect.h, self.zorder, self.visible, self.enabled, self.on, self.hover, self.value.to_bits(), self.children.len()).hash(&mut h);
         self.attrs.hash().hash(&mut h);
         for m in &self.meters {

@@ -2052,7 +2052,15 @@ impl App {
     /// [`App::invalidate_changes`].
     pub fn marks(&self) -> Marks {
         fn walk(c: &Ctrl, x: i32, y: i32, out: &mut Vec<(u64, crate::ctrl::Rect)>) {
-            out.push((c.draw_hash(), crate::ctrl::Rect::new(x, y, c.rect.w, c.rect.h)));
+            let mut h = c.draw_hash();
+            // A labeller draws its controls' labels outside their rects:
+            // a control's change repaints the whole labeller.
+            if c.class == "CtrlLabeller" {
+                for k in &c.children {
+                    h = h.rotate_left(7) ^ k.draw_hash();
+                }
+            }
+            out.push((h, crate::ctrl::Rect::new(x, y, c.rect.w, c.rect.h)));
             for k in &c.children {
                 walk(k, x + k.rect.x, y + k.rect.y, out);
             }
@@ -2921,6 +2929,21 @@ mod tests {
         let plain = app.menu.as_ref().unwrap().w;
         app.open_menu(&[0], items(), Some(1));
         assert_eq!(app.menu.as_ref().unwrap().w, plain + 20.0);
+    }
+
+    /// A labeller draws its controls' labels below them: a control's new
+    /// label or visibility repaints the whole labeller, labels included.
+    #[test]
+    fn a_labelled_controls_change_repaints_its_label() {
+        let mut lab = v2_ctrl("CtrlLabeller", "L", crate::ctrl::Rect::new(10, 10, 60, 40), 0.0);
+        let mut b = v2_ctrl("CtrlButton", "B", crate::ctrl::Rect::new(0, 0, 60, 20), 0.0);
+        b.display_name = "Effects".into();
+        lab.children.push(b);
+        let mut app = v2_app(vec![lab]);
+        let before = app.marks();
+        app.root.children[0].children[0].display_name = "Sends".into();
+        app.invalidate_changes(&before);
+        assert!(app.pending_damage().contains(&crate::ctrl::Rect::new(10, 10, 60, 40)), "{:?}", app.pending_damage());
     }
 
     /// A menu opened at the pointer inside a large area (a pattern grid's
