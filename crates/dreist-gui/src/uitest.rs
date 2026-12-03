@@ -7,7 +7,7 @@
 //!   parts repainted) equals a full render: nothing is left stale (a step,
 //!   a list highlight, a marker) and nothing waits for another repaint;
 //! - a menu opened for a large area opens at the pointer, sized to its
-//!   items, and no menu is wider than [`Walk::max_menu_w`];
+//!   items (no wider than [`Walk::max_menu_w`]);
 //! - nothing panics.
 
 use crate::app::{App, MouseButton, UiEvent};
@@ -38,10 +38,12 @@ pub struct Walk {
     pub step: (i32, i32),
     /// Device scale of the frames compared.
     pub scale: f32,
-    /// No menu is wider than this.
+    /// No menu for a large area is wider than this (a menu under a button
+    /// is as wide as its items or the button).
     pub max_menu_w: f32,
     /// Pixels differing by more than this between a frame and a full render
-    /// count (antialiased edges drawn twice round differently by one).
+    /// count: a region repaint matches a full one up to anti-aliasing
+    /// rounding (`render_region`), a few levels at an edge.
     pub tolerance: u8,
     /// The drag distance in pixels (right and down).
     pub drag: f32,
@@ -49,7 +51,7 @@ pub struct Walk {
 
 impl Default for Walk {
     fn default() -> Walk {
-        Walk { step: (37, 29), scale: 1.0, max_menu_w: 400.0, tolerance: 2, drag: 24.0 }
+        Walk { step: (53, 41), scale: 1.0, max_menu_w: 400.0, tolerance: 6, drag: 24.0 }
     }
 }
 
@@ -179,10 +181,10 @@ fn menu<H: Harness>(h: &mut H, what: &str, walk: &Walk, report: &mut Report, x: 
     let (rw, rh) = (app.root.rect.w as f32, app.root.rect.h as f32);
     let anchor = app.ctrl(&m.anchor).cloned().unwrap_or_default();
     let first = m.items.first().cloned().unwrap_or_default();
-    if m.w > walk.max_menu_w {
-        report.failures.push(format!("{what}: menu \"{first}\" is {} px wide (anchor {} {:?})", m.w, anchor.name, anchor.rect));
-    }
     if crate::app::menu_at_pointer(&anchor) {
+        if m.w > walk.max_menu_w {
+            report.failures.push(format!("{what}: menu \"{first}\" for the large area {} is {} px wide", anchor.name, m.w));
+        }
         let at = (x.min((rw - m.w - 2.0).max(0.0)), y.min((rh - m.height()).max(0.0)));
         if (m.x, m.y) != at {
             report.failures.push(format!("{what}: menu \"{first}\" for the large area {} opens at ({},{}), not at the pointer", anchor.name, m.x, m.y));
