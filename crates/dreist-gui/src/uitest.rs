@@ -45,13 +45,17 @@ pub struct Walk {
     /// count: a region repaint matches a full one up to anti-aliasing
     /// rounding (`render_region`), a few levels at an edge.
     pub tolerance: u8,
+    /// Fewer stale pixels than this are rounding too (the ends of a thin
+    /// line at a fractional place); a stale cell, highlight or marker is
+    /// hundreds.
+    pub min_pixels: usize,
     /// The drag distance in pixels (right and down).
     pub drag: f32,
 }
 
 impl Default for Walk {
     fn default() -> Walk {
-        Walk { step: (53, 41), scale: 1.0, max_menu_w: 400.0, tolerance: 6, drag: 24.0 }
+        Walk { step: (53, 41), scale: 1.0, max_menu_w: 400.0, tolerance: 6, min_pixels: 16, drag: 24.0 }
     }
 }
 
@@ -168,7 +172,7 @@ fn check<H: Harness>(h: &mut H, what: &str, walk: &Walk, report: &mut Report) {
     let Some(damage) = h.app().frame_damage.clone() else { return };
     let full = h.render(walk.scale);
     report.frames += 1;
-    if let Some((x0, y0, x1, y1, n)) = diff_box(&partial, &full, walk.tolerance) {
+    if let Some((x0, y0, x1, y1, n)) = diff_box(&partial, &full, walk.tolerance).filter(|d| d.4 >= walk.min_pixels) {
         let (cx, cy) = (((x0 + x1) / 2) as f32 / walk.scale, ((y0 + y1) / 2) as f32 / walk.scale);
         let under = controls_at(h.app(), cx as i32, cy as i32);
         report.failures.push(format!("{what}: {n} pixels stale in ({x0},{y0})-({x1},{y1}) (device px) over [{under}], repainted {damage:?}"));
