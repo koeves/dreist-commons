@@ -514,7 +514,7 @@ fn bbox(a: &Pixmap, b: &Pixmap, count: impl Fn(u32, u32) -> bool) -> Option<Diff
     let w = a.width();
     let mut n = 0;
     let mut bb: Option<(u32, u32, u32, u32)> = None;
-    for (i, (p, q)) in a.data().chunks_exact(4).zip(b.data().chunks_exact(4)).enumerate() {
+    for (i, (p, q)) in a.data().as_chunks::<4>().0.iter().zip(b.data().as_chunks::<4>().0.iter()).enumerate() {
         if p.iter().zip(q).any(|(x, y)| x.abs_diff(*y) > TOLERANCE) {
             let (x, y) = (i as u32 % w, i as u32 / w);
             if count(x, y) {
