@@ -2130,10 +2130,12 @@ impl App {
             self.dirty = true;
             return false;
         }
+        // A control's outline can reach half a stroke past its rectangle.
+        let pad = |r: crate::ctrl::Rect| crate::ctrl::Rect::new(r.x - 1, r.y - 1, r.w + 2, r.h + 2);
         for (a, b) in after.0.iter().zip(&before.0) {
             if a.0 != b.0 {
-                self.invalidate_rect(b.1);
-                self.invalidate_rect(a.1);
+                self.invalidate_rect(pad(b.1));
+                self.invalidate_rect(pad(a.1));
             }
         }
         true
@@ -2593,7 +2595,9 @@ mod tests {
             step(&mut app, [30, 50], "#204060", &[]);
             // One bar's state: that bar.
             step(&mut app, [30, 70], "#204060", &[b]);
-            // The other bar and a plain control.
+            // The other bar and a plain control (with a pixel round it for
+            // an outline).
+            let plain = crate::ctrl::Rect::new(plain.x - 1, plain.y - 1, plain.w + 2, plain.h + 2);
             step(&mut app, [10, 70], "#406080", &[a, plain, plain]);
             // Back to an earlier state: still repainted.
             step(&mut app, [30, 50], "#406080", &[a, b]);
