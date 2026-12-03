@@ -33,6 +33,14 @@ impl RectF {
     }
 }
 
+/// Round to the nearest integer, halves up: unlike `f32::round` (halves
+/// away from zero) it moves with the pixmap, so a region repaint, whose
+/// pixmap puts controls at negative coordinates, places text and shadows
+/// on the same pixels as a full render.
+fn round_half_up(v: f32) -> f32 {
+    (v + 0.5).floor()
+}
+
 fn paint(c: Colour) -> Paint<'static> {
     let mut p = Paint::default();
     p.set_color_rgba8(c.r, c.g, c.b, c.a);
@@ -692,8 +700,8 @@ impl<'a> Painter<'a> {
         for px in tmp.data_mut().iter_mut() {
             *px = (*px as f32 * k).round().min(255.0) as u8;
         }
-        let tx = ((r.x - pad + self.tx) * sc).round();
-        let ty = ((r.y - pad + self.ty) * sc).round();
+        let tx = round_half_up((r.x - pad + self.tx) * sc);
+        let ty = round_half_up((r.y - pad + self.ty) * sc);
         let b = (tx, ty, pw as f32, ph as f32);
         let m = if self.need_mask(b) { self.mask.as_ref() } else { None };
         debug_assert!(self.record.is_none(), "a recording painter drew");
@@ -958,14 +966,15 @@ impl<'a> Painter<'a> {
             VAlign::Center => ry + (rh - text_h) / 2.0 + asc,
             VAlign::Bottom => ry + rh + desc,
         };
-        // Floors (not truncation): a region repaint's pixmap puts controls
+        // Floors (not truncation, and halves rounded up, not away from
+        // zero): a region repaint's pixmap puts controls
         // left of or above it at negative coordinates.
         let (cx0, cy0) = ((clip.0 as f32 * scale).floor() as i32, (clip.1 as f32 * scale).floor() as i32);
         let (cx1, cy1) = (((clip.0 + clip.2) as f32 * scale).floor() as i32, ((clip.1 + clip.3) as f32 * scale).floor() as i32);
         let pw = self.pm.width() as i32;
         let ph = self.pm.height() as i32;
-        let mut pen = x0.round();
-        let baseline = baseline.round();
+        let mut pen = round_half_up(x0);
+        let baseline = round_half_up(baseline);
         let mut glyphs = Vec::new();
         for ch in s.chars() {
             let Some(f) = set.pick(ch) else { continue };
@@ -1035,6 +1044,30 @@ mod mask_tests {
                     };
                     panic!("scale {scale} clip {i}: {clip:?} ours {:?} raster {:?}", span(m.data()), span(r.data()));
                 }
+            }
+        }
+    }
+
+    /// Text at a half pixel lands on the same pixels when a region
+    /// repaint moves it to negative coordinates.
+    #[test]
+    fn text_moves_with_the_pixmap() {
+        let mut fonts = crate::text::Fonts::new(std::path::Path::new("/nonexistent"));
+        let font = crate::style::FontSpec::default();
+        let draw = |fonts: &mut crate::text::Fonts, tx: f32| {
+            let mut pm = Pixmap::new(120, 30).unwrap();
+            let mut p = Painter::new(&mut pm, fonts, 1.0);
+            p.tx = tx;
+            p.text(RectF::new(10.5, 3.5, 60.0, 20.0), "11 bars", Colour::WHITE, &font, HAlign::Left, VAlign::Center);
+            drop(p);
+            pm
+        };
+        let whole = draw(&mut fonts, 0.0);
+        assert!(whole.data().iter().any(|&b| b != 0), "the text drew nothing");
+        let moved = draw(&mut fonts, -20.0);
+        for y in 0..30 {
+            for x in 0..100 {
+                assert_eq!(moved.pixel(x, y), whole.pixel(x + 20, y), "at ({x}, {y})");
             }
         }
     }
