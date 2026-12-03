@@ -484,27 +484,7 @@ impl App {
 
     /// The nearest interactive control on `path` (innermost first).
     fn interactive(&self, path: &[usize]) -> Option<Vec<usize>> {
-        (0..=path.len())
-            .rev()
-            .map(|n| &path[..n])
-            .find(|p| {
-                self.ctrl(p).is_some_and(|c| {
-                    matches!(
-                        c.class.as_str(),
-                        "CtrlButton"
-                            | "CtrlPopupButton"
-                            | "CtrlKnob"
-                            | "CtrlTransmodKnob"
-                            | "CtrlSlider"
-                            | "CtrlTransmodSlider"
-                            | "CtrlPanSlider"
-                            | "CtrlRangeSlider"
-                            | "CtrlDisclosureButton"
-                            | "CtrlScrollBar"
-                    ) && c.enabled
-                })
-            })
-            .map(<[usize]>::to_vec)
+        (0..=path.len()).rev().map(|n| &path[..n]).find(|p| self.ctrl(p).is_some_and(|c| stock_interactive(&c.class) && c.enabled)).map(<[usize]>::to_vec)
     }
 
     /// Absolute origin of the control at `path` (a stale path stops at
@@ -2364,6 +2344,15 @@ pub const MENU_ANCHOR_MAX_H: i32 = 100;
 /// large area, unless it is a popup button.
 pub fn menu_at_pointer(c: &Ctrl) -> bool {
     c.class != "CtrlPopupButton" && (c.rect.w > MENU_ANCHOR_MAX_W || c.rect.h > MENU_ANCHOR_MAX_H)
+}
+
+/// A stock control class that takes the pointer itself (buttons, knobs,
+/// sliders, scroll bars).
+pub fn stock_interactive(class: &str) -> bool {
+    matches!(
+        class,
+        "CtrlButton" | "CtrlPopupButton" | "CtrlKnob" | "CtrlTransmodKnob" | "CtrlSlider" | "CtrlTransmodSlider" | "CtrlPanSlider" | "CtrlRangeSlider" | "CtrlDisclosureButton" | "CtrlScrollBar"
+    )
 }
 
 #[cfg(test)]
