@@ -45,3 +45,8 @@ resources, IDs, menus, readers) in the apps, not here.
     cargo clippy -p dreist-host --all-targets --all-features -- -D warnings
     cargo test -p dreist-host --all-features
     cargo fmt --all --check
+
+UI regression: `dreist_gui::uicheck` drives an `App` by pointer and keys and checks every partial
+repaint against a full frame. The apps' suites (`cargo test -p <app>-editor --lib ui_regress --
+--ignored`) run on non-draft pull requests (`ui.yml`, here against both apps' dev). `tools/smoke.sh`
+checks built bundles on each system (the apps' `platforms.yml`, on pull requests into main).
