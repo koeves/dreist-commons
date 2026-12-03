@@ -211,7 +211,7 @@ fn menu<H: Harness>(h: &mut H, what: &str, walk: &Walk, report: &mut Report, x: 
         if m.w > walk.max_menu_w {
             report.failures.push(format!("{what}: menu \"{first}\" for the large area {} is {} px wide", anchor.name, m.w));
         }
-        let at = (x.min((rw - m.w - 2.0).max(0.0)), y.min((rh - m.height()).max(0.0)));
+        let at = crate::app::menu_origin((x, y), (m.w, m.height()), (rw, rh));
         if (m.x, m.y) != at {
             report.failures.push(format!("{what}: menu \"{first}\" for the large area {} opens at ({},{}), not at the pointer", anchor.name, m.x, m.y));
         }
