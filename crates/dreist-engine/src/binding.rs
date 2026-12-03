@@ -147,6 +147,7 @@ pub mod id {
     pub const CLEAR_ALL_TRACK_AUTOMATION: u32 = 0xc0;
     pub const CLEAR_ALL_PATTERN_AUTOMATION: u32 = 0xc1;
     pub const SCENE_CLEAR: u32 = 0x108;
+    pub const BYPASS_TRACK: u32 = 0x9e;
     pub const SONG_SET_ACTIVE: u32 = 0x117;
     pub const SONG_CLEAR_ALL: u32 = 0x118;
     pub const SONG_ADD_PART: u32 = 0x119;

@@ -1506,12 +1506,16 @@ impl Dreist {
         let spbeat = self.sr as f64 * 60.0 / self.bpm;
         self.changes.clear();
         if self.song.active && self.playing {
+            // The user's changes from this block's messages reach the recorder
+            // first (the original reports them as they happen), so the song
+            // leaves the tracks they hold.
+            self.song_record_poll(self.ppq);
             let mut views = [EngineView::default(); 8];
             for (v, e) in views.iter_mut().zip(&self.engines) {
                 *v = EngineView { gate: e.state.gate, current_pattern: e.state.current_pattern };
             }
             let nv = self.engines.len().min(8);
-            self.cursor.cue(&self.song, self.ppq, n as u32, spbeat, &views[..nv], &mut self.changes);
+            self.cursor.cue(&self.song, self.ppq, n as u32, spbeat, &views[..nv], &mut self.songrec, self.scenes.bypass, &mut self.changes);
         }
         // Host MIDI at the block start.
         self.process_midi_in(n);
@@ -1789,6 +1793,26 @@ impl Dreist {
         if st.song_triggered || song || gated {
             st.gate = false;
         }
+    }
+
+    /// Bypass track [re:2474f6] (the song's and the scenes', 8 = none): with
+    /// the song active, a new bypass engine with its gate off starts its
+    /// pattern and the previous one with its gate on stops (song-sent, not
+    /// recorded).
+    fn set_bypass_track(&mut self, track: usize) {
+        let old = self.scenes.bypass;
+        if track > crate::scene::NO_BYPASS || track == old {
+            return;
+        }
+        if track != crate::scene::NO_BYPASS && self.song.active && self.engines.get(track).is_some_and(|e| !e.state.gate) {
+            self.msg_phase(track, None, true);
+            self.rec_skip[track] = true;
+        }
+        if old != crate::scene::NO_BYPASS && self.song.active && self.engines.get(old).is_some_and(|e| e.state.gate) {
+            self.msg_stop(old, true);
+            self.rec_skip[old] = true;
+        }
+        self.scenes.bypass = track;
     }
 
     /// [re:413596].
