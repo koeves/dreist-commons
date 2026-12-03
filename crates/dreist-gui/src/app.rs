@@ -534,9 +534,22 @@ impl App {
 
     /// Open a popup menu under the control at `anchor`.
     pub fn open_menu(&mut self, anchor: &[usize], items: Vec<String>, checked: Option<usize>) {
-        self.hide_tooltip();
         let (ax, ay) = self.origin(anchor);
         let (aw, ah) = self.ctrl(anchor).map(|c| (c.rect.w, c.rect.h)).unwrap_or((100, 20));
+        self.open_menu_in(anchor, items, checked, Rect::new(ax, ay, aw, ah));
+    }
+
+    /// Open a popup menu for `anchor` at the pointer (a click inside a
+    /// large area such as a grid): sized to its items, not to the area.
+    pub fn open_menu_at_pointer(&mut self, anchor: &[usize], items: Vec<String>, checked: Option<usize>) {
+        let (x, y) = (self.mouse.0.round() as i32, self.mouse.1.round() as i32);
+        self.open_menu_in(anchor, items, checked, Rect::new(x, y, 0, 0));
+    }
+
+    /// A menu below `under` (window coordinates), at least as wide.
+    fn open_menu_in(&mut self, anchor: &[usize], items: Vec<String>, checked: Option<usize>, under: Rect) {
+        self.hide_tooltip();
+        let (ax, ay, aw, ah) = (under.x, under.y, under.w, under.h);
         let w = crate::menu::menu_width(&self.skin.styles, &mut self.fonts, &items, checked, aw as f32);
         let attached = self.ctrl(anchor).is_some_and(|c| c.class == "CtrlPopupButton");
         let mut m = crate::menu::Menu { anchor: anchor.to_vec(), items, checked, x: ax as f32, y: (ay + ah) as f32, w, hover: None, attached };
@@ -2884,6 +2897,21 @@ mod tests {
         let plain = app.menu.as_ref().unwrap().w;
         app.open_menu(&[0], items(), Some(1));
         assert_eq!(app.menu.as_ref().unwrap().w, plain + 20.0);
+    }
+
+    /// A menu opened at the pointer inside a large area (a pattern grid's
+    /// step menu) is as wide as its items, not as the area.
+    #[test]
+    fn menus_at_the_pointer_fit_their_items() {
+        let mut app = v2_app(vec![v2_ctrl("CtrlPanel", "Grid", crate::ctrl::Rect::new(10, 10, 600, 200), 0.0)]);
+        let items = || vec!["Pen Tool".to_string(), "Erase Tool".into()];
+        app.open_menu(&[0], items(), None);
+        assert_eq!(app.menu.as_ref().unwrap().w, 600.0);
+        app.mouse_move(200.0, 50.0);
+        app.open_menu_at_pointer(&[0], items(), None);
+        let m = app.menu.as_ref().unwrap();
+        assert!(m.w < 100.0, "{}", m.w);
+        assert_eq!((m.x, m.y), (200.0, 50.0));
     }
 
     /// [re:9c68e5]: second-generation menu items are picked on the
