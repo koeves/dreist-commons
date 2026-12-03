@@ -1,6 +1,7 @@
 //! [re:c39e6e] ([re:cd8a9c] ..): song parts switch each engine's pattern on and
 //! off at quarter-note positions. See the dreist-re song notes.
 
+use crate::songrec::SongRecorder;
 use dreist_formats::Node;
 
 /// Song times are quantized to 1/960 QN ([re:4c3473]).
@@ -179,7 +180,11 @@ impl SongCursor {
     /// `frames` long. With the internal loop on, a range crossing the loop end
     /// is cued up to the end, a `Resync` is placed at the loop point, and the
     /// rest is cued from the loop start (and the next block resyncs again).
-    pub fn cue(&mut self, song: &Song, ppq: f64, frames: u32, spbeat: f64, engines: &[EngineView], out: &mut Vec<Change>) {
+    ///
+    /// Held tracks (see [`SongRecorder::held`]) are left to the user, and
+    /// the `bypass` track keeps playing its own pattern [re:ff4062].
+    #[allow(clippy::too_many_arguments)]
+    pub fn cue(&mut self, song: &Song, ppq: f64, frames: u32, spbeat: f64, engines: &[EngineView], rec: &mut SongRecorder, bypass: usize, out: &mut Vec<Change>) {
         let bps = 1.0 / spbeat;
         // A fixed copy (this runs on the audio thread).
         let mut buf = [EngineView::default(); 8];
@@ -202,11 +207,13 @@ impl SongCursor {
         let mut resynced = false;
         if (cued - a).abs() > 0.5 {
             // Transport jump: record every pattern stop, resync the song, restart here.
+            rec.jump(quantize_round(cued));
             resync(views, out);
             cued = a;
             resynced = true;
         }
         if self.wrapped {
+            rec.wrapped(quantize_round(cued));
             resync(views, out);
             self.wrapped = false;
         }
@@ -232,20 +239,33 @@ impl SongCursor {
                 wrap = true;
             }
         }
+        if wrap || skip_first {
+            rec.close_all(quantize_round(loop_end));
+        }
         let at = |t: f64, r: f64| ((spbeat * (t - r)).ceil() as i32).max(0) as u32;
         for track in 0..views.len().min(8) {
+            let held = rec.held(track);
+            let captured = rec.open_capture(track).is_some();
+            if track == bypass {
+                // The bypass track plays its own pattern: restarted when the gate is off.
+                if !held && !views[track].gate {
+                    out.push(Change { offset: 0, engine: track, kind: ChangeKind::Start { pattern: views[track].current_pattern, phase: 0.0 } });
+                }
+                continue;
+            }
             if wrap {
-                if !skip_first {
-                    cue_range(song, track, &views[track], start, loop_end, eff, false, spbeat, frames, out);
+                if !skip_first && !held {
+                    cue_range(song, track, &views[track], start, loop_end, eff, false, captured, spbeat, frames, out);
                 }
                 if track == 0 {
                     out.push(Change { offset: at(loop_end, eff), engine: 0, kind: ChangeKind::Resync });
                 }
+                rec.release(track);
                 // The loop-point Resync is still pending: the engine state is unchanged.
-                cue_range(song, track, &views[track], loop_start, b, eff - len, true, spbeat, frames, out);
+                cue_range(song, track, &views[track], loop_start, b, eff - len, true, captured, spbeat, frames, out);
                 self.wrapped = true;
-            } else {
-                cue_range(song, track, &views[track], start, b, ref_ppq, false, spbeat, frames, out);
+            } else if !held {
+                cue_range(song, track, &views[track], start, b, ref_ppq, false, captured, spbeat, frames, out);
             }
         }
         out.sort_by_key(|c| c.offset);
@@ -255,13 +275,14 @@ impl SongCursor {
 
 /// Cue up track changes [re:b8174e] for one track over `[a, b)`; offsets
 /// are relative to `r` (QN at the block start). `fresh` (after a loop wrap)
-/// disables the "already playing this pattern" shortcut.
+/// disables the "already playing this pattern" shortcut. Outside parts the
+/// song stops the engine unless its pattern is `captured`.
 #[allow(clippy::too_many_arguments)]
-fn cue_range(song: &Song, track: usize, e: &EngineView, a: f64, b: f64, r: f64, fresh: bool, spbeat: f64, frames: u32, out: &mut Vec<Change>) {
+fn cue_range(song: &Song, track: usize, e: &EngineView, a: f64, b: f64, r: f64, fresh: bool, captured: bool, spbeat: f64, frames: u32, out: &mut Vec<Change>) {
     let at = |t: f64| ((spbeat * (t - r)).ceil() as i32).max(0) as u32;
     match song.last_overlapping(track, a, b) {
         None => {
-            if e.gate {
+            if e.gate && !captured {
                 out.push(Change { offset: at(a).min(frames.saturating_sub(1)), engine: track, kind: ChangeKind::Stop });
             }
         }
@@ -374,7 +395,7 @@ mod tests {
         for blk in 0..(14 * 24000 / 512) {
             let ppq = (blk * n) as f64 / spbeat;
             ev.clear();
-            cur.cue(&s, ppq, n, spbeat, &[EngineView { gate, current_pattern: pat }], &mut ev);
+            cur.cue(&s, ppq, n, spbeat, &[EngineView { gate, current_pattern: pat }], &mut SongRecorder::default(), 8, &mut ev);
             for c in &ev {
                 match c.kind {
                     ChangeKind::Start { pattern, .. } => {
@@ -414,7 +435,7 @@ mod tests {
         for blk in 0..(9 * 24000 / 512) {
             let ppq = (blk * n) as f64 / spbeat;
             ev.clear();
-            cur.cue(&s, ppq, n, spbeat, &[EngineView { gate, current_pattern: 2 }], &mut ev);
+            cur.cue(&s, ppq, n, spbeat, &[EngineView { gate, current_pattern: 2 }], &mut SongRecorder::default(), 8, &mut ev);
             for c in &ev {
                 let t = ((blk * n) + c.offset) as f64 / spbeat;
                 match c.kind {
