@@ -214,6 +214,48 @@ impl SongRecorder {
         }
     }
 
+    /// The pattern of the track's open capture.
+    pub fn open_capture(&self, track: usize) -> Option<usize> {
+        self.current.get(track).copied().flatten()
+    }
+
+    /// The song leaves a held track alone [re:ff4062]: one with an open
+    /// capture or played by the user since the last transport change.
+    pub fn held(&self, track: usize) -> bool {
+        track < TRACKS && (self.current[track].is_some() || self.played[track])
+    }
+
+    /// A loop wrap hands the track back to the song [re:ff4062].
+    pub fn release(&mut self, track: usize) {
+        if track < TRACKS {
+            self.played[track] = false;
+        }
+    }
+
+    /// Every capture closes at a loop wrap [re:ff4062] (`time` rounded).
+    pub fn close_all(&mut self, time: f64) {
+        let rec = self.recording();
+        self.record_all_stops(quantize_round(time), rec);
+    }
+
+    /// A transport jump [re:ff4062]: every capture closes, the played flags
+    /// clear and recording stops.
+    pub fn jump(&mut self, time: f64) {
+        self.close_all(time);
+        self.played = [false; TRACKS];
+        self.stop(time);
+    }
+
+    /// The block after a loop wrap [re:ff4062]: every capture closes, and
+    /// a running recording restarts.
+    pub fn wrapped(&mut self, time: f64) {
+        self.close_all(time);
+        if self.recording() {
+            self.stop(time);
+            self.start(time);
+        }
+    }
+
     /// `e_updatePatternPower` 0x1a7: power on ends a stopped stretch.
     pub fn power_on(&mut self, track: usize, time: f64) {
         if track < TRACKS && self.played[track] && self.current[track] == Some(STOP_PART) {
@@ -255,6 +297,30 @@ mod tests {
         r.disarm(20.0);
         assert_eq!(r.events.last(), Some(&SongEvent::State(0)));
         assert!(r.events.contains(&SongEvent::Stopped { track: 1, pattern: 0, time: 20.0, recording: true }));
+    }
+
+    #[test]
+    fn held_tracks_jumps_and_wraps() {
+        let mut r = SongRecorder::default();
+        r.pattern_started(0, 1, false, 1.0, 0.0);
+        r.pattern_started(1, 2, true, 1.0, 0.0);
+        assert!(r.held(0) && !r.held(1), "an empty pattern on an unplayed track holds nothing");
+        r.events.clear();
+        r.close_all(4.0);
+        assert_eq!(r.events, vec![SongEvent::Stopped { track: 0, pattern: 1, time: 4.0, recording: false }]);
+        assert!(r.held(0), "still played");
+        r.release(0);
+        assert!(!r.held(0));
+        r.arm(true, 4.0);
+        r.pattern_started(2, 3, false, 5.0, 0.0);
+        r.events.clear();
+        r.wrapped(8.0);
+        assert_eq!(r.events, vec![SongEvent::Stopped { track: 2, pattern: 3, time: 8.0, recording: true }, SongEvent::State(0), SongEvent::State(2)], "a running recording restarts");
+        r.pattern_started(2, 3, false, 9.0, 0.0);
+        r.events.clear();
+        r.jump(12.0);
+        assert_eq!(r.events, vec![SongEvent::Stopped { track: 2, pattern: 3, time: 12.0, recording: true }, SongEvent::State(0)]);
+        assert!(!r.held(2) && r.state == 0);
     }
 
     #[test]
