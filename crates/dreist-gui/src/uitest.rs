@@ -86,7 +86,7 @@ fn diff_box(a: &Pixmap, b: &Pixmap, tol: u8) -> Option<(usize, usize, usize, usi
     }
     let w = a.width() as usize;
     let (mut x0, mut y0, mut x1, mut y1, mut n) = (usize::MAX, usize::MAX, 0, 0, 0);
-    for (i, (p, q)) in a.data().chunks_exact(4).zip(b.data().chunks_exact(4)).enumerate() {
+    for (i, (p, q)) in a.data().as_chunks::<4>().0.iter().zip(b.data().as_chunks::<4>().0).enumerate() {
         if p.iter().zip(q).any(|(u, v)| u.abs_diff(*v) > tol) {
             let (x, y) = (i % w, i / w);
             x0 = x0.min(x);
