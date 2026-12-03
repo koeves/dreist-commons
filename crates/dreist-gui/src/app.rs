@@ -2031,14 +2031,18 @@ impl App {
     /// The tree's drawable state, to repaint only what changes until
     /// [`App::invalidate_changes`].
     pub fn marks(&self) -> Marks {
-        fn walk(c: &Ctrl, x: i32, y: i32, out: &mut Vec<(u64, crate::ctrl::Rect)>) {
-            out.push((c.draw_hash(), crate::ctrl::Rect::new(x, y, c.rect.w, c.rect.h)));
+        // A labeller draws its children's names next to them: a child's
+        // change repaints the labeller too.
+        fn walk(c: &Ctrl, x: i32, y: i32, label: Option<crate::ctrl::Rect>, out: &mut Vec<(u64, crate::ctrl::Rect)>) {
+            let r = crate::ctrl::Rect::new(x, y, c.rect.w, c.rect.h);
+            out.push((c.draw_hash(), label.map_or(r, |l| l.union(&r))));
+            let label = (c.class == "CtrlLabeller").then_some(r);
             for k in &c.children {
-                walk(k, x + k.rect.x, y + k.rect.y, out);
+                walk(k, x + k.rect.x, y + k.rect.y, label, out);
             }
         }
         let mut v = Vec::with_capacity(self.marks_len.get());
-        walk(&self.root, self.root.rect.x, self.root.rect.y, &mut v);
+        walk(&self.root, self.root.rect.x, self.root.rect.y, None, &mut v);
         self.marks_len.set(v.len());
         Marks(v)
     }
