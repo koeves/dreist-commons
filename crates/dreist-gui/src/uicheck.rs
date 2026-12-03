@@ -553,7 +553,10 @@ mod tests {
         let skin = crate::Skin { dir: "/nonexistent".into(), ours: "/nonexistent".into(), theme: String::new(), styles: crate::style::StyleSheet::new(), cache: Default::default() };
         let b = Ctrl { class: "CtrlButton".into(), name: "B".into(), rect: Rect::new(20, 20, 80, 24), visible: true, enabled: true, text: "Button".into(), ..Ctrl::default() };
         let t = Ctrl { class: "CtrlTextBox".into(), name: "T".into(), rect: Rect::new(20, 60, 100, 16), visible: true, enabled: true, text: "Text".into(), ..Ctrl::default() };
-        let root = Ctrl { class: "root".into(), rect: Rect::new(0, 0, 400, 300), visible: true, enabled: true, children: vec![b, t], ..Ctrl::default() };
+        // A plain filled panel: its colour shows without fonts.
+        let mut p = Ctrl { class: "CtrlPanel".into(), name: "P".into(), rect: Rect::new(150, 20, 60, 30), visible: true, enabled: true, ..Ctrl::default() };
+        p.set_attr("fillColour", "#204060".into());
+        let root = Ctrl { class: "root".into(), rect: Rect::new(0, 0, 400, 300), visible: true, enabled: true, children: vec![b, t, p], ..Ctrl::default() };
         Some(App::new(skin, root))
     }
 
@@ -564,7 +567,7 @@ mod tests {
         d.assert_clean();
         // A change behind the app's back: no damage, no redraw.
         d.step("silent change");
-        d.app().root.children[0].text = "Changed".into();
+        d.app().root.children[2].set_attr("fillColour", "#c08040".into());
         d.frame();
         let f = d.take_failures();
         assert_eq!(f.len(), 1, "{f:?}");
@@ -576,8 +579,8 @@ mod tests {
         let Some(app) = app() else { return };
         let mut d = Driver::new(Bare(app), 2.0);
         d.step("half damaged change");
-        d.app().root.children[0].text = "Changed".into();
-        d.app().invalidate_rect(Rect::new(20, 20, 30, 24));
+        d.app().root.children[2].set_attr("fillColour", "#c08040".into());
+        d.app().invalidate_rect(Rect::new(150, 20, 30, 30));
         d.frame();
         let f = d.take_failures();
         assert!(!f.is_empty() && f[0].what.contains("differs from a complete frame"), "{f:?}");
