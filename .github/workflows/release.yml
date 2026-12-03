@@ -29,8 +29,10 @@ on:
         type: boolean
         default: false
 
+# Read-only by default: only the publishing job writes (builds and tests
+# run third-party code).
 permissions:
-  contents: write
+  contents: read
 
 env:
   TAG: ${{ inputs.tag || github.ref_name }}
@@ -52,12 +54,14 @@ jobs:
     # since the previous tag (.github/release/notes.sh, cliff.toml).
     needs: [commits, ci]
     if: inputs.upload || (github.event_name == 'push' && github.ref_type == 'tag')
+    permissions:
+      contents: write
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
         with:
           tool: git-cliff
       - name: Release notes
