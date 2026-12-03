@@ -532,8 +532,14 @@ impl App {
         UiEvent::Mouse { path, overload, kind, x: self.mouse.0 - ox as f32, y: self.mouse.1 - oy as f32 }
     }
 
-    /// Open a popup menu under the control at `anchor`.
+    /// Open a popup menu under the control at `anchor`, at least as wide
+    /// ([re:0e12f0]: the caller's width). A large area (a grid, a list, a
+    /// song or mixer body) is no button to hang a menu under: its menus
+    /// open at the pointer, sized to their items (see [`menu_at_pointer`]).
     pub fn open_menu(&mut self, anchor: &[usize], items: Vec<String>, checked: Option<usize>) {
+        if self.ctrl(anchor).is_some_and(menu_at_pointer) {
+            return self.open_menu_at_pointer(anchor, items, checked);
+        }
         let (ax, ay) = self.origin(anchor);
         let (aw, ah) = self.ctrl(anchor).map(|c| (c.rect.w, c.rect.h)).unwrap_or((100, 20));
         self.open_menu_in(anchor, items, checked, Rect::new(ax, ay, aw, ah));
@@ -553,14 +559,7 @@ impl App {
         let w = crate::menu::menu_width(&self.skin.styles, &mut self.fonts, &items, checked, aw as f32);
         let attached = self.ctrl(anchor).is_some_and(|c| c.class == "CtrlPopupButton");
         let mut m = crate::menu::Menu { anchor: anchor.to_vec(), items, checked, x: ax as f32, y: (ay + ah) as f32, w, hover: None, attached };
-        let (rw, rh) = (self.root.rect.w as f32, self.root.rect.h as f32);
-        // [re:0e12f0].
-        if m.y + m.height() > rh {
-            m.y = (rh - m.height()).max(0.0);
-        }
-        if m.x + m.w > rw {
-            m.x = (rw - m.w - 2.0).max(0.0);
-        }
+        (m.x, m.y) = menu_origin((m.x, m.y), (m.w, m.height()), (self.root.rect.w as f32, self.root.rect.h as f32));
         self.menu = Some(m);
         self.pressed = None;
         self.menu_press = None;
@@ -2342,6 +2341,31 @@ pub fn stepper_text(v: f32, step: f32) -> String {
     if step.fract() == 0.0 { format!("{}", v.round() as i64) } else { format!("{v:.2}") }
 }
 
+/// Where a menu of `size` asked for at `at` opens inside a window of
+/// `window` size ([re:0e12f0]): one running off the bottom moves up to fit,
+/// one running off the right moves to W − w − 2.
+pub fn menu_origin(at: (f32, f32), size: (f32, f32), window: (f32, f32)) -> (f32, f32) {
+    let (mut x, mut y) = at;
+    if y + size.1 > window.1 {
+        y = (window.1 - size.1).max(0.0);
+    }
+    if x + size.0 > window.0 {
+        x = (window.0 - size.0 - 2.0).max(0.0);
+    }
+    (x, y)
+}
+
+/// Areas wider or taller than these are no buttons: a menu opened for one
+/// opens at the pointer.
+pub const MENU_ANCHOR_MAX_W: i32 = 300;
+pub const MENU_ANCHOR_MAX_H: i32 = 100;
+
+/// Whether a menu for `c` opens at the pointer rather than under it: a
+/// large area, unless it is a popup button.
+pub fn menu_at_pointer(c: &Ctrl) -> bool {
+    c.class != "CtrlPopupButton" && (c.rect.w > MENU_ANCHOR_MAX_W || c.rect.h > MENU_ANCHOR_MAX_H)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2903,15 +2927,28 @@ mod tests {
     /// step menu) is as wide as its items, not as the area.
     #[test]
     fn menus_at_the_pointer_fit_their_items() {
-        let mut app = v2_app(vec![v2_ctrl("CtrlPanel", "Grid", crate::ctrl::Rect::new(10, 10, 600, 200), 0.0)]);
+        let mut app = v2_app(vec![v2_ctrl("CtrlPanel", "Grid", crate::ctrl::Rect::new(10, 10, 600, 200), 0.0), v2_ctrl("CtrlButton", "B", crate::ctrl::Rect::new(10, 220, 150, 20), 0.0)]);
         let items = || vec!["Pen Tool".to_string(), "Erase Tool".into()];
-        app.open_menu(&[0], items(), None);
-        assert_eq!(app.menu.as_ref().unwrap().w, 600.0);
+        // A button's menu hangs under it, at least as wide.
+        app.mouse_move(20.0, 230.0);
+        app.open_menu(&[1], items(), None);
+        let m = app.menu.as_ref().unwrap();
+        assert_eq!((m.x, m.y, m.w), (10.0, 240.0, 150.0));
         app.mouse_move(200.0, 50.0);
+        app.open_menu(&[0], items(), None);
+        let m = app.menu.as_ref().unwrap();
+        assert!(m.w < 100.0, "a large anchor: at the pointer, {}", m.w);
+        assert_eq!((m.x, m.y), (200.0, 50.0));
         app.open_menu_at_pointer(&[0], items(), None);
         let m = app.menu.as_ref().unwrap();
         assert!(m.w < 100.0, "{}", m.w);
         assert_eq!((m.x, m.y), (200.0, 50.0));
+        // Near the right and bottom edges it moves inside the window.
+        app.mouse_move(395.0, 395.0);
+        app.open_menu(&[0], items(), None);
+        let m = app.menu.as_ref().unwrap();
+        assert!(m.x + m.w <= 400.0 && m.y + m.height() <= 400.0, "{} {} {}", m.x, m.y, m.w);
+        assert_eq!((m.x, m.y), menu_origin((395.0, 395.0), (m.w, m.height()), (400.0, 400.0)));
     }
 
     /// [re:9c68e5]: second-generation menu items are picked on the
