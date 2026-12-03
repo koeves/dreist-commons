@@ -559,14 +559,7 @@ impl App {
         let w = crate::menu::menu_width(&self.skin.styles, &mut self.fonts, &items, checked, aw as f32);
         let attached = self.ctrl(anchor).is_some_and(|c| c.class == "CtrlPopupButton");
         let mut m = crate::menu::Menu { anchor: anchor.to_vec(), items, checked, x: ax as f32, y: (ay + ah) as f32, w, hover: None, attached };
-        let (rw, rh) = (self.root.rect.w as f32, self.root.rect.h as f32);
-        // [re:0e12f0].
-        if m.y + m.height() > rh {
-            m.y = (rh - m.height()).max(0.0);
-        }
-        if m.x + m.w > rw {
-            m.x = (rw - m.w - 2.0).max(0.0);
-        }
+        (m.x, m.y) = menu_origin((m.x, m.y), (m.w, m.height()), (self.root.rect.w as f32, self.root.rect.h as f32));
         self.menu = Some(m);
         self.pressed = None;
         self.menu_press = None;
@@ -2348,6 +2341,20 @@ pub fn stepper_text(v: f32, step: f32) -> String {
     if step.fract() == 0.0 { format!("{}", v.round() as i64) } else { format!("{v:.2}") }
 }
 
+/// Where a menu of `size` asked for at `at` opens inside a window of
+/// `window` size ([re:0e12f0]): one running off the bottom moves up to fit,
+/// one running off the right moves to W − w − 2.
+pub fn menu_origin(at: (f32, f32), size: (f32, f32), window: (f32, f32)) -> (f32, f32) {
+    let (mut x, mut y) = at;
+    if y + size.1 > window.1 {
+        y = (window.1 - size.1).max(0.0);
+    }
+    if x + size.0 > window.0 {
+        x = (window.0 - size.0 - 2.0).max(0.0);
+    }
+    (x, y)
+}
+
 /// Areas wider or taller than these are no buttons: a menu opened for one
 /// opens at the pointer.
 pub const MENU_ANCHOR_MAX_W: i32 = 300;
@@ -2936,6 +2943,12 @@ mod tests {
         let m = app.menu.as_ref().unwrap();
         assert!(m.w < 100.0, "{}", m.w);
         assert_eq!((m.x, m.y), (200.0, 50.0));
+        // Near the right and bottom edges it moves inside the window.
+        app.mouse_move(395.0, 395.0);
+        app.open_menu(&[0], items(), None);
+        let m = app.menu.as_ref().unwrap();
+        assert!(m.x + m.w <= 400.0 && m.y + m.height() <= 400.0, "{} {} {}", m.x, m.y, m.w);
+        assert_eq!((m.x, m.y), menu_origin((395.0, 395.0), (m.w, m.height()), (400.0, 400.0)));
     }
 
     /// [re:9c68e5]: second-generation menu items are picked on the
