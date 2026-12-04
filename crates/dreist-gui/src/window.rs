@@ -34,6 +34,18 @@ pub trait WindowApp: 'static {
     }
 }
 
+/// A [`WindowApp`] as the target of keys ([`crate::keys::key_down`]).
+struct Via<'a, T: WindowApp>(&'a mut T);
+
+impl<T: WindowApp> crate::keys::Target for Via<'_, T> {
+    fn app(&mut self) -> &mut App {
+        self.0.app()
+    }
+    fn event(&mut self, ev: &UiEvent) {
+        self.0.event(ev);
+    }
+}
+
 /// An [`App`] with a [`Hook`].
 pub struct Hooked(pub App, pub Hook);
 
@@ -325,65 +337,33 @@ impl<T: WindowApp> Handler<T> {
         if k.state != keyboard_types::KeyState::Down {
             return Some(if self.app.app().is_editing() { EventStatus::Captured } else { EventStatus::Ignored });
         }
-        match &k.key {
-            keyboard_types::Key::Character(s) => {
-                let cmd = self.app.app().mods.cmd;
-                let capture = self.app.captures_keys();
-                // [re:f26c4b]: a text box being edited takes the
-                // editing shortcuts and lets no other one through.
-                if cmd && self.app.app().is_editing() {
-                    if let Some(key) = shortcut_key(s, k.code, k.location, k.modifiers) {
-                        self.edit_shortcut(&key);
-                    }
-                    return Some(EventStatus::Captured);
+        let key = match &k.key {
+            keyboard_types::Key::Character(s) => crate::keys::Key::Char { text: s.clone(), shortcut: shortcut_key(s, k.code, k.location, k.modifiers) },
+            other => crate::keys::Key::Named(match other {
+                keyboard_types::Key::Enter => "Enter",
+                keyboard_types::Key::Escape => "Escape",
+                keyboard_types::Key::Backspace => "Backspace",
+                keyboard_types::Key::Delete => "Delete",
+                keyboard_types::Key::ArrowLeft => "Left",
+                keyboard_types::Key::ArrowRight => "Right",
+                keyboard_types::Key::ArrowUp => "Up",
+                keyboard_types::Key::ArrowDown => "Down",
+                keyboard_types::Key::Home => "Home",
+                keyboard_types::Key::End => "End",
+                keyboard_types::Key::Tab => "Tab",
+                _ => "",
+            }),
+        };
+        let captures = self.app.captures_keys();
+        match crate::keys::key_down(&mut Via(&mut self.app), &key, captures) {
+            crate::keys::Keyed::Used => {}
+            crate::keys::Keyed::Captured => return Some(EventStatus::Captured),
+            crate::keys::Keyed::Ignored => return Some(EventStatus::Ignored),
+            crate::keys::Keyed::Edit(key) => {
+                if let Some(key) = key {
+                    self.edit_shortcut(&key);
                 }
-                if cmd || !self.app.app().is_editing() {
-                    let Some(key) = shortcut_key(s, k.code, k.location, k.modifiers) else {
-                        return Some(if capture { EventStatus::Captured } else { EventStatus::Ignored });
-                    };
-                    let ev = self.app.app().shortcut(&key);
-                    if ev.is_empty() {
-                        return Some(if capture { EventStatus::Captured } else { EventStatus::Ignored });
-                    }
-                    self.dispatch(ev);
-                    return Some(if cmd || capture { EventStatus::Captured } else { EventStatus::Ignored });
-                }
-                if !self.app.app().key_text(s) {
-                    return Some(EventStatus::Ignored);
-                }
-            }
-            keyboard_types::Key::Escape if self.app.app().escape() => {}
-            other if !self.app.app().is_editing() => {
-                let key = match other {
-                    keyboard_types::Key::Backspace | keyboard_types::Key::Delete => "delete",
-                    keyboard_types::Key::ArrowLeft => "left",
-                    keyboard_types::Key::ArrowRight => "right",
-                    keyboard_types::Key::ArrowUp => "up",
-                    keyboard_types::Key::ArrowDown => "down",
-                    keyboard_types::Key::Enter => "enter",
-                    _ => return Some(if self.app.captures_keys() { EventStatus::Captured } else { EventStatus::Ignored }),
-                };
-                let ev = self.app.app().shortcut(key);
-                self.dispatch(ev);
-            }
-            other => {
-                let name = match other {
-                    keyboard_types::Key::Enter => "Enter",
-                    keyboard_types::Key::Escape => "Escape",
-                    keyboard_types::Key::Backspace => "Backspace",
-                    keyboard_types::Key::Delete => "Delete",
-                    keyboard_types::Key::ArrowLeft => "Left",
-                    keyboard_types::Key::ArrowRight => "Right",
-                    keyboard_types::Key::Home => "Home",
-                    keyboard_types::Key::End => "End",
-                    keyboard_types::Key::Tab => "Tab",
-                    _ => "",
-                };
-                let (ev, used) = self.app.app().key_named(name);
-                self.dispatch(ev);
-                if !used {
-                    return Some(EventStatus::Ignored);
-                }
+                return Some(EventStatus::Captured);
             }
         }
         None

@@ -12,6 +12,7 @@ pub mod cursor;
 pub mod dragout;
 pub mod edit;
 pub mod hostkeys;
+pub mod keys;
 pub mod menu;
 pub mod menubar;
 pub mod meter;
@@ -26,6 +27,7 @@ pub mod splitter;
 pub mod style;
 pub mod text;
 pub mod tooltip;
+pub mod uicheck;
 pub mod v2ctl;
 #[cfg(feature = "window")]
 pub mod window;

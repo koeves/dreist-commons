@@ -1,0 +1,73 @@
+name: UI regression
+
+# The apps' UI regression suites (dreist-editor and einst-editor
+# ui_regress: the editor driven by pointer and keys, every frame checked
+# against a complete fresh frame) on each app's dev branch, built against
+# this pull request's commons. Runs on pull requests into dev and main once
+# they are ready for review (not on drafts), and by hand.
+on:
+  pull_request:
+    branches: [dev, main]
+    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A newer push to the same pull request cancels the older run.
+concurrency:
+  group: ui-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  ui:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    strategy:
+      fail-fast: false
+      matrix:
+        app: [dreist, einst]
+    name: ui (${{ matrix.app }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: commons
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: koeves/${{ matrix.app }}
+          ref: dev
+          path: app
+      - name: The app on this commons
+        run: rm -rf app/commons && ln -s ../commons app/commons
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: app
+      - name: System packages
+        run: |
+          # The runners' mirror first, then the main Ubuntu archive: either one is sometimes down.
+          install() { sudo apt-get -o Acquire::Retries=3 update && sudo apt-get install -y --no-install-recommends pkg-config libasound2-dev libjack-jackd2-dev libx11-dev libx11-xcb-dev libxcb1-dev libxcb-icccm4-dev libxcb-dri2-0-dev libxcursor-dev libgl1-mesa-dev; }
+          if ! install; then
+            sudo sed -i -e 's|mirror+file:/etc/apt/apt-mirrors.txt|http://archive.ubuntu.com/ubuntu/|g' \
+              -e 's|http://azure.archive.ubuntu.com/ubuntu|http://archive.ubuntu.com/ubuntu|g' /etc/apt/sources.list.d/ubuntu.sources
+            install
+          fi
+      - name: UI regression suite
+        # Failing frames go to ui-failures (before, drawn and complete PNGs).
+        working-directory: app
+        env:
+          DREIST_UICHECK_OUT: ${{ github.workspace }}/ui-failures
+        run: |
+          mkdir -p "$DREIST_UICHECK_OUT"
+          cargo test -p ${{ matrix.app }}-editor --lib ui_regress -- --ignored
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: ui-failures-${{ matrix.app }}
+          path: ui-failures
+          retention-days: 7
+          if-no-files-found: ignore

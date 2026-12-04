@@ -484,27 +484,7 @@ impl App {
 
     /// The nearest interactive control on `path` (innermost first).
     fn interactive(&self, path: &[usize]) -> Option<Vec<usize>> {
-        (0..=path.len())
-            .rev()
-            .map(|n| &path[..n])
-            .find(|p| {
-                self.ctrl(p).is_some_and(|c| {
-                    matches!(
-                        c.class.as_str(),
-                        "CtrlButton"
-                            | "CtrlPopupButton"
-                            | "CtrlKnob"
-                            | "CtrlTransmodKnob"
-                            | "CtrlSlider"
-                            | "CtrlTransmodSlider"
-                            | "CtrlPanSlider"
-                            | "CtrlRangeSlider"
-                            | "CtrlDisclosureButton"
-                            | "CtrlScrollBar"
-                    ) && c.enabled
-                })
-            })
-            .map(<[usize]>::to_vec)
+        (0..=path.len()).rev().map(|n| &path[..n]).find(|p| self.ctrl(p).is_some_and(|c| stock_interactive(&c.class) && c.enabled)).map(<[usize]>::to_vec)
     }
 
     /// Absolute origin of the control at `path` (a stale path stops at
@@ -2051,14 +2031,18 @@ impl App {
     /// The tree's drawable state, to repaint only what changes until
     /// [`App::invalidate_changes`].
     pub fn marks(&self) -> Marks {
-        fn walk(c: &Ctrl, x: i32, y: i32, out: &mut Vec<(u64, crate::ctrl::Rect)>) {
-            out.push((c.draw_hash(), crate::ctrl::Rect::new(x, y, c.rect.w, c.rect.h)));
+        // A labeller draws its children's names next to them: a child's
+        // change repaints the labeller too.
+        fn walk(c: &Ctrl, x: i32, y: i32, label: Option<crate::ctrl::Rect>, out: &mut Vec<(u64, crate::ctrl::Rect)>) {
+            let r = crate::ctrl::Rect::new(x, y, c.rect.w, c.rect.h);
+            out.push((c.draw_hash(), label.map_or(r, |l| l.union(&r))));
+            let label = (c.class == "CtrlLabeller").then_some(r);
             for k in &c.children {
-                walk(k, x + k.rect.x, y + k.rect.y, out);
+                walk(k, x + k.rect.x, y + k.rect.y, label, out);
             }
         }
         let mut v = Vec::with_capacity(self.marks_len.get());
-        walk(&self.root, self.root.rect.x, self.root.rect.y, &mut v);
+        walk(&self.root, self.root.rect.x, self.root.rect.y, None, &mut v);
         self.marks_len.set(v.len());
         Marks(v)
     }
@@ -2150,10 +2134,12 @@ impl App {
             self.dirty = true;
             return false;
         }
+        // A control's outline can reach half a stroke past its rectangle.
+        let pad = |r: crate::ctrl::Rect| crate::ctrl::Rect::new(r.x - 1, r.y - 1, r.w + 2, r.h + 2);
         for (a, b) in after.0.iter().zip(&before.0) {
             if a.0 != b.0 {
-                self.invalidate_rect(b.1);
-                self.invalidate_rect(a.1);
+                self.invalidate_rect(pad(b.1));
+                self.invalidate_rect(pad(a.1));
             }
         }
         true
@@ -2364,6 +2350,15 @@ pub const MENU_ANCHOR_MAX_H: i32 = 100;
 /// large area, unless it is a popup button.
 pub fn menu_at_pointer(c: &Ctrl) -> bool {
     c.class != "CtrlPopupButton" && (c.rect.w > MENU_ANCHOR_MAX_W || c.rect.h > MENU_ANCHOR_MAX_H)
+}
+
+/// A stock control class that takes the pointer itself (buttons, knobs,
+/// sliders, scroll bars).
+pub fn stock_interactive(class: &str) -> bool {
+    matches!(
+        class,
+        "CtrlButton" | "CtrlPopupButton" | "CtrlKnob" | "CtrlTransmodKnob" | "CtrlSlider" | "CtrlTransmodSlider" | "CtrlPanSlider" | "CtrlRangeSlider" | "CtrlDisclosureButton" | "CtrlScrollBar"
+    )
 }
 
 #[cfg(test)]
@@ -2604,7 +2599,9 @@ mod tests {
             step(&mut app, [30, 50], "#204060", &[]);
             // One bar's state: that bar.
             step(&mut app, [30, 70], "#204060", &[b]);
-            // The other bar and a plain control.
+            // The other bar and a plain control (with a pixel round it for
+            // an outline).
+            let plain = crate::ctrl::Rect::new(plain.x - 1, plain.y - 1, plain.w + 2, plain.h + 2);
             step(&mut app, [10, 70], "#406080", &[a, plain, plain]);
             // Back to an earlier state: still repainted.
             step(&mut app, [30, 50], "#406080", &[a, b]);

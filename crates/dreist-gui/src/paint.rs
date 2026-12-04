@@ -468,8 +468,13 @@ impl<'a> Painter<'a> {
         let s = self.scale;
         let (cx, cy, cw, ch) = self.clip;
         let (x0, y0, x1, y1) = (cx as f32 * s, cy as f32 * s, (cx + cw) as f32 * s, (cy + ch) as f32 * s);
-        let whole = x0 <= 0.0 && y0 <= 0.0 && x1 >= self.pm.width() as f32 && y1 >= self.pm.height() as f32;
-        if whole || (b.0 >= x0 - 0.01 && b.1 >= y0 - 0.01 && b.0 + b.2 <= x1 + 0.01 && b.1 + b.3 <= y1 + 0.01) {
+        let (pw, ph) = (self.pm.width() as f32, self.pm.height() as f32);
+        let whole = x0 <= 0.0 && y0 <= 0.0 && x1 >= pw && y1 >= ph;
+        // Only the part on the pixmap counts: a partial repaint draws into
+        // a pixmap of the repainted area, and a draw crossing its edge
+        // must not be masked where a whole frame would not mask it.
+        let (bx0, by0, bx1, by1) = (b.0.max(0.0), b.1.max(0.0), (b.0 + b.2).min(pw), (b.1 + b.3).min(ph));
+        if whole || (bx0 >= x0 - 0.01 && by0 >= y0 - 0.01 && bx1 <= x1 + 0.01 && by1 <= y1 + 0.01) {
             return false;
         }
         if self.mask_clip != Some(self.clip) || self.mask.is_none() {
@@ -692,8 +697,8 @@ impl<'a> Painter<'a> {
         for px in tmp.data_mut().iter_mut() {
             *px = (*px as f32 * k).round().min(255.0) as u8;
         }
-        let tx = ((r.x - pad + self.tx) * sc).round();
-        let ty = ((r.y - pad + self.ty) * sc).round();
+        let tx = ((r.x - pad + self.tx) * sc + 0.5).floor();
+        let ty = ((r.y - pad + self.ty) * sc + 0.5).floor();
         let b = (tx, ty, pw as f32, ph as f32);
         let m = if self.need_mask(b) { self.mask.as_ref() } else { None };
         debug_assert!(self.record.is_none(), "a recording painter drew");
@@ -734,6 +739,18 @@ impl<'a> Painter<'a> {
     }
 
     pub fn stroke_rect(&mut self, r: RectF, c: Colour, width: f32) {
+        // As the four rectangles it covers (cut to the clip like any
+        // rectangle; see [`Painter::line`]), the sides between the top and
+        // bottom edges so no pixel is covered twice.
+        if self.dash.is_none() && width > 0.0 && r.w > width && r.h > width {
+            let hw = width / 2.0;
+            let (x0, y0, x1, y1) = (r.x - hw, r.y - hw, r.x + r.w + hw, r.y + r.h + hw);
+            self.fill_rect(RectF::new(x0, y0, x1 - x0, width), c);
+            self.fill_rect(RectF::new(x0, y1 - width, x1 - x0, width), c);
+            self.fill_rect(RectF::new(x0, y0 + width, width, y1 - y0 - 2.0 * width), c);
+            self.fill_rect(RectF::new(x1 - width, y0 + width, width, y1 - y0 - 2.0 * width), c);
+            return;
+        }
         if let Some(rect) = tiny_skia::Rect::from_xywh(r.x, r.y, r.w, r.h) {
             self.stroke_path(&PathBuilder::from_rect(rect), c, width);
         }
@@ -781,6 +798,15 @@ impl<'a> Painter<'a> {
     }
 
     pub fn line(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, c: Colour, width: f32) {
+        // Upright and level lines as the rectangle they cover (butt caps):
+        // cut to the clip like any rectangle, so a partial repaint that
+        // cuts one gives the pixels a whole frame gives (a stroke crossing
+        // the repaint's edge is rasterized differently along all of it).
+        if self.dash.is_none() && width > 0.0 && (x0 == x1 || y0 == y1) && !(x0 == x1 && y0 == y1) {
+            let hw = width / 2.0;
+            let r = if x0 == x1 { RectF::new(x0 - hw, y0.min(y1), width, (y1 - y0).abs()) } else { RectF::new(x0.min(x1), y0 - hw, (x1 - x0).abs(), width) };
+            return self.fill_rect(r, c);
+        }
         let mut pb = PathBuilder::new();
         pb.move_to(x0, y0);
         pb.line_to(x1, y1);
@@ -964,8 +990,10 @@ impl<'a> Painter<'a> {
         let (cx1, cy1) = (((clip.0 + clip.2) as f32 * scale).floor() as i32, ((clip.1 + clip.3) as f32 * scale).floor() as i32);
         let pw = self.pm.width() as i32;
         let ph = self.pm.height() as i32;
-        let mut pen = x0.round();
-        let baseline = baseline.round();
+        // Half up (not `round`, which rounds halves away from zero): the
+        // same pixels wherever the pixmap's origin is (a region repaint).
+        let mut pen = (x0 + 0.5).floor();
+        let baseline = (baseline + 0.5).floor();
         let mut glyphs = Vec::new();
         for ch in s.chars() {
             let Some(f) = set.pick(ch) else { continue };
