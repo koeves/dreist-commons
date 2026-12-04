@@ -1702,11 +1702,13 @@ impl Dreist {
             }
             ChangeKind::Stop => self.msg_stop(c.engine, true),
             ChangeKind::Resync => {
-                // Song resync [re:662b0c].
+                // Song resync [re:662b0c]: song-sent for every engine, so
+                // the gates it closes are not the user's stops.
                 if self.song.active {
                     for e in &mut self.engines {
                         e.state.gate = false;
                     }
+                    self.rec_skip = [true; ENGINES];
                 }
             }
         }
