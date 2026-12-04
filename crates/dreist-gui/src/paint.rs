@@ -467,14 +467,26 @@ impl<'a> Painter<'a> {
     pub fn need_mask(&mut self, b: (f32, f32, f32, f32)) -> bool {
         let s = self.scale;
         let (cx, cy, cw, ch) = self.clip;
-        let (x0, y0, x1, y1) = (cx as f32 * s, cy as f32 * s, (cx + cw) as f32 * s, (cy + ch) as f32 * s);
+        // The clip's edges on whole device pixels, halves up, as the mask
+        // cuts them: a drawing that reaches into an edge pixel is masked,
+        // so it gets that pixel the same way in any pixmap.
+        let snap = |v: i32| (v as f32 * s + 0.5).floor();
+        let (x0, y0, x1, y1) = (snap(cx), snap(cy), snap(cx + cw), snap(cy + ch));
         let (pw, ph) = (self.pm.width() as f32, self.pm.height() as f32);
         let whole = x0 <= 0.0 && y0 <= 0.0 && x1 >= pw && y1 >= ph;
-        // Only the part on the pixmap counts: a partial repaint draws into
-        // a pixmap of the repainted area, and a draw crossing its edge
-        // must not be masked where a whole frame would not mask it.
-        let (bx0, by0, bx1, by1) = (b.0.max(0.0), b.1.max(0.0), (b.0 + b.2).min(pw), (b.1 + b.3).min(ph));
-        if whole || (bx0 >= x0 - 0.01 && by0 >= y0 - 0.01 && bx1 <= x1 + 0.01 && by1 <= y1 + 0.01) {
+        // The device pixels the draw may touch: anti-aliasing reaches up
+        // to half a pixel past its bounds (a drawing ending on a pixel's
+        // edge can still tint that pixel). Only the part on the pixmap
+        // counts: a partial repaint draws into a pixmap of the repainted
+        // area, and a draw crossing its edge must not be masked where a
+        // whole frame would not mask it. Masking whenever a pixel could
+        // leave the clip keeps every edge the same in any pixmap.
+        const AA: f32 = 0.5;
+        let bx0 = (b.0 - AA).max(0.0).floor();
+        let by0 = (b.1 - AA).max(0.0).floor();
+        let bx1 = (b.0 + b.2 + AA).min(pw).ceil();
+        let by1 = (b.1 + b.3 + AA).min(ph).ceil();
+        if whole || (bx0 >= x0 && by0 >= y0 && bx1 <= x1 && by1 <= y1) {
             return false;
         }
         if self.mask_clip != Some(self.clip) || self.mask.is_none() {
@@ -505,6 +517,55 @@ impl<'a> Painter<'a> {
         ((b.x() + self.tx - pad) * s, (b.y() + self.ty - pad) * s, (b.width() + 2.0 * pad) * s, (b.height() + 2.0 * pad) * s)
     }
 
+    /// Draw a path (`draw` fills or strokes it under the transform it is
+    /// given) covering the device-pixel rectangle `b`, masked where it
+    /// needs the clip. tiny-skia cuts a path crossing the pixmap's edge
+    /// into new curves that rasterize a little differently, so a small
+    /// path crossing the edge (a partial repaint's pixmap cuts through
+    /// knobs and buttons) is drawn whole over a copy of the pixels beneath
+    /// it and copied back: it gets the pixels a whole frame gives it.
+    fn draw_path(&mut self, b: (f32, f32, f32, f32), t: Transform, draw: impl FnOnce(&mut Pixmap, Transform, Option<&Mask>)) {
+        /// The largest side drawn whole (larger shapes are panels, whose
+        /// straight edges cut the same).
+        const WHOLE: f32 = 256.0;
+        let m = if self.need_mask(b) { self.mask.as_ref() } else { None };
+        debug_assert!(self.record.is_none(), "a recording painter drew");
+        let (pw, ph) = (self.pm.width() as f32, self.pm.height() as f32);
+        let crosses = b.0 < 1.0 || b.1 < 1.0 || b.0 + b.2 > pw - 1.0 || b.1 + b.3 > ph - 1.0;
+        let on = b.0 < pw && b.1 < ph && b.0 + b.2 > 0.0 && b.1 + b.3 > 0.0;
+        if !(crosses && on && b.2 <= WHOLE && b.3 <= WHOLE) {
+            draw(self.pm, t, m);
+            return;
+        }
+        let (ox, oy) = ((b.0 - 1.0).floor() as i32, (b.1 - 1.0).floor() as i32);
+        let (w, h) = ((b.0 + b.2 + 1.0).ceil() as i32 - ox, (b.1 + b.3 + 1.0).ceil() as i32 - oy);
+        let Some(mut tmp) = Pixmap::new(w as u32, h as u32) else { return };
+        // The part on the pixmap, in both pixmaps' coordinates.
+        let (x0, y0) = (ox.max(0), oy.max(0));
+        let (x1, y1) = ((ox + w).min(pw as i32), (oy + h).min(ph as i32));
+        let (n, pmw, tw) = ((x1 - x0) as usize * 4, pw as usize, w as usize);
+        let rows = |y: i32| ((y as usize * pmw + x0 as usize) * 4, ((y - oy) as usize * tw + (x0 - ox) as usize) * 4);
+        for y in y0..y1 {
+            let (d, t) = rows(y);
+            tmp.data_mut()[t..t + n].copy_from_slice(&self.pm.data()[d..d + n]);
+        }
+        let sub = m.and_then(|m| {
+            let mut sm = Mask::new(w as u32, h as u32)?;
+            for y in y0..y1 {
+                let (d, t) = rows(y);
+                sm.data_mut()[t / 4..(t + n) / 4].copy_from_slice(&m.data()[d / 4..(d + n) / 4]);
+            }
+            Some(sm)
+        });
+        if m.is_none() || sub.is_some() {
+            draw(&mut tmp, t.post_translate(-ox as f32, -oy as f32), sub.as_ref());
+        }
+        for y in y0..y1 {
+            let (d, t) = rows(y);
+            self.pm.data_mut()[d..d + n].copy_from_slice(&tmp.data()[t..t + n]);
+        }
+    }
+
     pub fn clip_is_empty(&self) -> bool {
         self.clip.2 <= 0 || self.clip.3 <= 0
     }
@@ -522,9 +583,7 @@ impl<'a> Painter<'a> {
         }
         let t = self.transform();
         let b = self.device_bounds(path, 0.0);
-        let m = if self.need_mask(b) { self.mask.as_ref() } else { None };
-        debug_assert!(self.record.is_none(), "a recording painter drew");
-        self.pm.fill_path(path, &paint(c), FillRule::Winding, t, m);
+        self.draw_path(b, t, |pm, t, m| pm.fill_path(path, &paint(c), FillRule::Winding, t, m));
     }
 
     pub fn stroke_path(&mut self, path: &tiny_skia::Path, c: Colour, width: f32) {
@@ -544,9 +603,7 @@ impl<'a> Painter<'a> {
         let dash = self.dash.filter(|(d, g)| *d > 0.0 && *g > 0.0).and_then(|(d, g)| StrokeDash::new(vec![d, g], 0.0));
         let s = Stroke { width, dash, ..Stroke::default() };
         let b = self.device_bounds(path, width / 2.0);
-        let m = if self.need_mask(b) { self.mask.as_ref() } else { None };
-        debug_assert!(self.record.is_none(), "a recording painter drew");
-        self.pm.stroke_path(path, paint, &s, t, m);
+        self.draw_path(b, t, |pm, t, m| pm.stroke_path(path, paint, &s, t, m));
     }
 
     /// Fill `path` with a linear gradient from `from` to `g.to` across its
@@ -580,9 +637,7 @@ impl<'a> Painter<'a> {
         };
         let t = self.transform();
         let db = self.device_bounds(path, 0.0);
-        let m = if self.need_mask(db) { self.mask.as_ref() } else { None };
-        debug_assert!(self.record.is_none(), "a recording painter drew");
-        self.pm.fill_path(path, &paint, FillRule::Winding, t, m);
+        self.draw_path(db, t, |pm, t, m| pm.fill_path(path, &paint, FillRule::Winding, t, m));
     }
 
     /// Fill `path` in `c`, or with a gradient from `c` when `g` is set.
@@ -665,9 +720,7 @@ impl<'a> Painter<'a> {
         let paint = Paint { anti_alias: true, shader, ..Default::default() };
         let t = self.transform();
         let db = self.device_bounds(path, 0.0);
-        let m = if self.need_mask(db) { self.mask.as_ref() } else { None };
-        debug_assert!(self.record.is_none(), "a recording painter drew");
-        self.pm.fill_path(path, &paint, FillRule::Winding, t, m);
+        self.draw_path(db, t, |pm, t, m| pm.fill_path(path, &paint, FillRule::Winding, t, m));
     }
 
     /// A soft glow behind text: `s` drawn as [`text_fx`](Self::text_fx)
@@ -719,7 +772,11 @@ impl<'a> Painter<'a> {
         // (large panels behind a small repaint stay cheap).
         let (x0, y0, x1, y1) = ((r.x + self.tx) * s, (r.y + self.ty) * s, (r.x + r.w + self.tx) * s, (r.y + r.h + self.ty) * s);
         let (cx, cy, cw, ch) = self.clip;
-        let (cx0, cy0, cx1, cy1) = (cx as f32 * s, cy as f32 * s, (cx + cw) as f32 * s, (cy + ch) as f32 * s);
+        // The clip on whole device pixels, halves up, as a clip mask cuts
+        // (a fractional clip edge would blend the edge pixel here but not
+        // under a mask, so a partial repaint would differ from a frame).
+        let snap = |v: i32| (v as f32 * s + 0.5).floor();
+        let (cx0, cy0, cx1, cy1) = (snap(cx), snap(cy), snap(cx + cw), snap(cy + ch));
         let (l, t, rr, b) = (x0.max(cx0), y0.max(cy0), x1.min(cx1), y1.min(cy1));
         // Nothing (or a sliver tiny-skia's hairline path rejects) left.
         if rr - l < 0.01 || b - t < 0.01 {
