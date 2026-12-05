@@ -1728,8 +1728,9 @@ impl<'s> Renderer<'s> {
     /// 6. a modulated parameter: a 1 px opaque colDepth arc on the rim along
     ///    the sweep (not a full circle, so it stays clear of the bottom gap),
     ///    drawn before the handles;
-    /// 4. while a source is selected, at each zone end that differs from the
-    ///    base: a 2 px colHandleBorder line from max(r_dot − L, r_in + 1) to
+    /// 4. while a source is selected, at the zone's end (with `polar` also its
+    ///    mirror, when it differs from the end), at the base while the depth
+    ///    is 0, so the handle can be grabbed: a 2 px colHandleBorder line from max(r_dot − L, r_in + 1) to
     ///    c − 1 (L = md / 2 + t / 2 − 1, the value line's length) and, knobs
     ///    over 32 px, a dot d = max(c − r_out − .5, 3) across at r_dot =
     ///    r_out + d / 2 that fills the ring (colHandleFill inset max(.2·d, .6),
@@ -1879,17 +1880,14 @@ impl<'s> Renderer<'s> {
         let rim = cx - 1.0;
         let rad = cx - (md * 0.5 + half);
         let ray = |p: &mut Painter, a: f32, r0: f32| p.line(cx + a.cos() * r0, cy + a.sin() * r0, cx + a.cos() * rim, cy + a.sin() * rim, ring, 2.0);
-        // 4: depth handles.
-        if zone {
+        // 4: depth handles, also at the base while the depth is 0.
+        if secondary {
             let d = (cx - r_out - 0.5).max(3.0);
             let r_dot = r_out + d * 0.5;
             let dlt = ((d * 0.5 + 0.5) / r_dot).min(1.0).asin().to_degrees();
             let r0 = (r_dot - (rim - rad)).max(r_in + 1.0);
-            let ends: &[f32] = if polar { &[end, mirror] } else { &[end] };
+            let ends: &[f32] = if polar && (mirror - end).abs() >= 1e-6 { &[end, mirror] } else { &[end] };
             for &v in ends {
-                if (v - base).abs() < 1e-6 {
-                    continue;
-                }
                 let a = handle_angle(v, dlt);
                 ray(p, a, r0);
                 if !small {
@@ -2002,8 +2000,9 @@ impl<'s> Renderer<'s> {
     /// main track main_w wide, L = w − 1 − main_w / 2): the depth zone only
     /// on the strip, opaque colDepth; the live position a notch over the
     /// outer 60 % of the strip (max(round(.6·strip), 1) wide, max(floor(hs /
-    /// 4), 2) tall, centred on yc(pos)); the frame under the handles; at each
-    /// zone end that differs from the base a 2 px colHandleBorder line from
+    /// 4), 2) tall, centred on yc(pos)); the frame under the handles; while a
+    /// source is selected, at the zone's end (`polar`: also its mirror, when
+    /// it differs; at the base while the depth is 0) a 2 px colHandleBorder line from
     /// max(main_w + d / 2 − L, 0) to w − 1 and a disc d = strip − .5 across
     /// on the strip (colHandleFill inset max(.2·d, .6)); while a source is
     /// selected a 2 px colHandleBorder line from main_w / 2 to w − 1 at the
@@ -2083,15 +2082,12 @@ impl<'s> Renderer<'s> {
             p.stroke_rect(RectF::new(0.5, 0.5, w - 1.0, h - 1.0), depth, 1.0);
         }
         let x1 = w - 1.0;
-        if secondary && has {
+        if secondary {
             let d = sw - 0.5;
             let l = x1 - (main_x + main_w * 0.5);
             let x0 = (strip.x + d * 0.5 - l).max(0.0);
-            let ends: &[f32] = if polar { &[end, mirror] } else { &[end] };
+            let ends: &[f32] = if polar && (mirror - end).abs() >= 1e-6 { &[end, mirror] } else { &[end] };
             for &v in ends {
-                if (v - base).abs() < 1e-6 {
-                    continue;
-                }
                 let y = yc(v);
                 p.fill_rect(RectF::new(x0, y - 1.0, x1 - x0, 2.0), ring);
                 let r = RectF::new(strip.x, y - d * 0.5, d, d);
@@ -4065,6 +4061,22 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn handle_lines_depth_handle_with_no_depth() {
+        let s = handle_lines_sheet();
+        // Knob, base .5 (270°), depth 0: the dot (d = 7) at r_dot = 26 above
+        // the centre, under the value line (x 29..31): its ring at x 27 and
+        // 32, its fill at x 28.
+        let a = draw(&s, &ctrl("CtrlTransmodKnob", "T", 60, 60, &[("editingDepth", "true"), ("baseValue", "0.5"), ("modDepth", "0")]));
+        assert!(is_white(px(&a, 60, 27, 4)) && is_white(px(&a, 60, 32, 4)), "the dot's ring");
+        assert_eq!(px(&a, 60, 28, 4), [0, 0, 0], "the dot's fill");
+        // Slider, base .2, depth 0: the disc (d = 3.5) on the strip at yc(.2)
+        // = 76, sticking out of the 2 px value line (y 75..77).
+        let a = draw(&s, &ctrl("CtrlTransmodSlider", "T", 16, 100, &[("editingDepth", "true"), ("baseValue", "0.2"), ("modDepth", "0")]));
+        assert!(px(&a, 16, 13, 74).iter().all(|&v| v > 180) && px(&a, 16, 13, 77).iter().all(|&v| v > 180), "the disc on the strip");
+        assert!(!is_white(px(&a, 16, 13, 72)), "only around the base");
     }
 
     #[test]
