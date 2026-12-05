@@ -103,6 +103,18 @@ fn handles(window: &Window) -> Option<Handles> {
     }
 }
 
+/// Windows: a press in the editor gives its window the keyboard focus
+/// ([`take_keyboard_focus`]).
+static CLICK_FOCUS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether a press in the editor takes the keyboard focus (Windows). The
+/// standalone app turns it on: its editor is a child of the app's own
+/// window, which keeps the focus and drops the keys otherwise. Plugins
+/// leave it off, so the host keeps its shortcuts.
+pub fn take_keyboard_focus(on: bool) {
+    CLICK_FOCUS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
 struct Handler<T: WindowApp> {
     app: T,
     surface: Option<softbuffer::Surface<Handles, Handles>>,
@@ -455,6 +467,9 @@ impl<T: WindowApp> WindowHandler for Handler<T> {
                 }
             }
             Event::Mouse(MouseEvent::ButtonPressed { button, .. }) => {
+                if cfg!(windows) && CLICK_FOCUS.load(std::sync::atomic::Ordering::Relaxed) && !window.has_focus() {
+                    window.focus();
+                }
                 let b = if button == baseview::MouseButton::Right { MouseButton::Right } else { MouseButton::Left };
                 let ev = self.app.app().mouse_down(b);
                 self.dispatch(ev);
