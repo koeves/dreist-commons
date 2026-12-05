@@ -12,7 +12,7 @@ use std::mem;
 use std::num::{NonZeroI32, NonZeroU32};
 use std::ptr::{self, NonNull};
 use std::slice;
-use std::sync::{mpsc, Mutex, OnceLock};
+use std::sync::{mpsc, Mutex};
 use std::thread;
 
 use windows_sys::Win32::Foundation::HWND;
@@ -160,8 +160,11 @@ pub struct Win32Impl<D: ?Sized, W> {
 
 impl<D: ?Sized, W> Drop for Win32Impl<D, W> {
     fn drop(&mut self) {
-        // Release our resources.
+        // Release our resources: the buffer's DC first, while the
+        // allocator thread still runs.
+        drop(self.buffer.take());
         Allocator::get().release(self.window.0, self.dc.0);
+        Allocator::finish();
     }
 }
 
@@ -225,10 +228,13 @@ impl<D: HasDisplayHandle, W: HasWindowHandle> SurfaceInterface<D, W> for Win32Im
         // Get the handle to the device context.
         // SAFETY: We have confirmed that the window handle is valid.
         let hwnd = handle.hwnd.get() as HWND;
+        // The allocator thread runs while any surface lives.
+        Allocator::acquire();
         let dc = Allocator::get().get_dc(hwnd);
 
         // GetDC returns null if there is a platform error.
         if dc.is_null() {
+            Allocator::finish();
             return Err(SoftBufferError::PlatformError(
                 Some("Device Context is null".into()),
                 Some(Box::new(io::Error::last_os_error())),
@@ -335,37 +341,83 @@ impl<D: HasDisplayHandle, W: HasWindowHandle> BufferInterface for BufferImpl<'_,
 /// Device contexts can only be allocated or freed on the thread that originated them.
 /// So we spawn a thread specifically for allocating and freeing device contexts.
 /// This is the interface to that thread.
-struct Allocator {
-    /// The channel for sending commands.
-    sender: Mutex<mpsc::Sender<Command>>,
+///
+/// The thread runs while any surface lives and is joined when the last one
+/// goes ([`Allocator::finish`]): a plugin host may unload the library right
+/// after, and a thread left behind would run code that is gone.
+struct Allocator;
+
+/// The running allocator thread and the surfaces using it.
+struct Running {
+    sender: mpsc::Sender<Command>,
+    thread: thread::JoinHandle<()>,
+    users: usize,
+}
+
+static RUNNING: Mutex<Option<Running>> = Mutex::new(None);
+
+fn running() -> std::sync::MutexGuard<'static, Option<Running>> {
+    RUNNING.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 impl Allocator {
     /// Get the global instance of the allocator.
     fn get() -> &'static Allocator {
-        static ALLOCATOR: OnceLock<Allocator> = OnceLock::new();
-        ALLOCATOR.get_or_init(|| {
-            let (sender, receiver) = mpsc::channel::<Command>();
+        &Allocator
+    }
 
-            // Create a thread responsible for DC handling.
-            thread::Builder::new()
-                .name(concat!("softbuffer_", env!("CARGO_PKG_VERSION"), "_dc_allocator").into())
-                .spawn(move || {
-                    while let Ok(command) = receiver.recv() {
-                        command.handle();
-                    }
-                })
-                .expect("failed to spawn the DC allocator thread");
+    /// A surface starts using the allocator (its thread starts if needed).
+    fn acquire() {
+        let mut r = running();
+        if let Some(r) = r.as_mut() {
+            r.users += 1;
+            return;
+        }
+        let (sender, receiver) = mpsc::channel::<Command>();
 
-            Allocator {
-                sender: Mutex::new(sender),
+        // Create a thread responsible for DC handling.
+        let thread = thread::Builder::new()
+            .name(concat!("softbuffer_", env!("CARGO_PKG_VERSION"), "_dc_allocator").into())
+            .spawn(move || {
+                while let Ok(command) = receiver.recv() {
+                    command.handle();
+                }
+            })
+            .expect("failed to spawn the DC allocator thread");
+        *r = Some(Running {
+            sender,
+            thread,
+            users: 1,
+        });
+    }
+
+    /// A surface is done with the allocator: the last one ends its thread
+    /// (after the commands already sent) and waits for it.
+    fn finish() {
+        let done = {
+            let mut r = running();
+            match r.as_mut() {
+                Some(run) if run.users > 1 => {
+                    run.users -= 1;
+                    None
+                }
+                Some(_) => r.take(),
+                None => None,
             }
-        })
+        };
+        if let Some(run) = done {
+            drop(run.sender);
+            if run.thread.thread().id() != thread::current().id() {
+                let _ = run.thread.join();
+            }
+        }
     }
 
     /// Send a command to the allocator thread.
     fn send_command(&self, cmd: Command) {
-        self.sender.lock().unwrap().send(cmd).unwrap();
+        if let Some(r) = running().as_ref() {
+            let _ = r.sender.send(cmd);
+        }
     }
 
     /// Get the device context for a window.
@@ -376,7 +428,7 @@ impl Allocator {
         self.send_command(Command::GetDc { window, callback });
 
         // Wait for the response back.
-        waiter.recv().unwrap()
+        waiter.recv().unwrap_or(ptr::null_mut())
     }
 
     /// Allocate a new device context.
@@ -387,7 +439,7 @@ impl Allocator {
         self.send_command(Command::Allocate { dc, callback });
 
         // Wait for the response back.
-        waiter.recv().unwrap()
+        waiter.recv().unwrap_or(ptr::null_mut())
     }
 
     /// Deallocate a device context.
