@@ -823,6 +823,12 @@ impl Dreist {
         self.preview.is_some()
     }
 
+    /// The preview voice's sample (its address, to compare with the
+    /// editor's) and frame ([re:284040]), while it plays.
+    pub fn preview_playback(&self) -> Option<(usize, u32)> {
+        self.preview.as_ref().map(|p| (Arc::as_ptr(&p.data) as usize, p.pos as u32))
+    }
+
     fn render_preview(&mut self, l: &mut [f32], r: &mut [f32]) {
         let Some(pv) = self.preview.as_mut() else { return };
         let g = dreist_dsp::convert::gain_to_amp(self.preview_volume);
@@ -3021,6 +3027,23 @@ mod tests {
         let (mut l, mut r) = (vec![0.0; 64], vec![0.0; 64]);
         g.process(&mut l, &mut r);
         assert!(l.iter().all(|v| v.is_finite()));
+    }
+
+    /// The preview voice reports its sample and frame while it plays, and
+    /// nothing once it ended (the slicer's play position, Dreist #165).
+    #[test]
+    fn preview_reports_its_position() {
+        let mut g = Dreist::empty(44_100.0, RenderOptions::default());
+        let data = std::sync::Arc::new(dreist_dsp::voice::SampleData { left: vec![0.5; 1000], right: None, sample_rate: 44_100.0 });
+        assert_eq!(g.preview_playback(), None);
+        g.start_preview_region(data.clone(), 100, 1000, false);
+        let (mut l, mut r) = (vec![0.0; 256], vec![0.0; 256]);
+        g.process(&mut l, &mut r);
+        assert_eq!(g.preview_playback(), Some((std::sync::Arc::as_ptr(&data) as usize, 356)));
+        for _ in 0..4 {
+            g.process(&mut l, &mut r);
+        }
+        assert_eq!(g.preview_playback(), None, "ended");
     }
 
     /// [re:d45697] [re:37ad21]: each modulator slot reports the parameters

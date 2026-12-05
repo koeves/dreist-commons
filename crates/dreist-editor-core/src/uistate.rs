@@ -19,6 +19,8 @@ pub struct UiState {
     pub mod_fresh: bool,
     /// Song position (QN) while playing.
     pub song_pos: Option<f64>,
+    /// The preview voice's sample address and frame while it plays.
+    pub preview_pos: Option<(usize, u32)>,
     /// The host reports a loop this block.
     pub host_loop: bool,
     /// Messages from editor-only bindings.
@@ -62,6 +64,7 @@ pub struct Inbox {
     pub mods_triggered: u32,
     pub mod_live: Option<dreist_engine::livemod::LiveSnapshot>,
     pub song_pos: Option<f64>,
+    pub preview_pos: Option<(usize, u32)>,
     pub host_loop: bool,
     pub editor_messages: Vec<dreist_engine::binding::Message>,
     pub automation: Vec<dreist_engine::binding::Message>,
@@ -91,6 +94,7 @@ impl Inbox {
             self.mod_live = Some(s.mod_live.clone());
         }
         self.song_pos = s.song_pos;
+        self.preview_pos = s.preview_pos;
         self.host_loop = s.host_loop;
         self.editor_messages.append(&mut s.editor_messages);
         self.automation.append(&mut s.automation);
