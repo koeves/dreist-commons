@@ -168,7 +168,8 @@ impl SampleCache {
     /// [re:1d38e7], read by the timestretch parameter update at
     /// [re:dc2d9d]). Read again only when the file changed.
     pub fn sidecar_bpm(&mut self, sample: &Path) -> Option<f32> {
-        let gsa = sample.with_extension("gsa");
+        let places = crate::gsa::places();
+        let gsa = places.find(sample).unwrap_or_else(|| places.save_path(sample));
         let stamp = std::fs::metadata(&gsa).ok().and_then(|m| Some((m.len(), m.modified().ok()?)));
         if let Some((_, bpm)) = self.sidecars.get(&gsa).filter(|(s, _)| *s == stamp) {
             return *bpm;
