@@ -124,6 +124,11 @@ pub fn release(id: u64) {
     }
 }
 
+/// Plugin instances that have not called [`release`] yet.
+pub fn instances() -> usize {
+    LIVE.load(Relaxed)
+}
+
 /// Ends a block when dropped (see [`Monitor::block`]).
 pub struct BlockScope<'a> {
     monitor: &'a Monitor,

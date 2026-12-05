@@ -162,7 +162,7 @@ impl Slot {
         }
         let (tx, rx) = std::sync::mpsc::channel();
         let file = path.to_path_buf();
-        let spawned = std::thread::Builder::new().name("waveform".into()).spawn(move || {
+        let spawned = crate::jobs::spawn("waveform", move || {
             let _ = tx.send(Peaks::load(&file));
         });
         if spawned.is_err() {

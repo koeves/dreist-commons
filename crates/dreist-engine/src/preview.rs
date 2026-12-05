@@ -159,7 +159,7 @@ impl PreviewLoader {
         }
         if !self.started {
             let shared = self.shared.clone();
-            if std::thread::Builder::new().name("preview-decode".into()).spawn(move || worker(shared)).is_err() {
+            if crate::jobs::spawn("preview-decode", move || worker(shared)).is_err() {
                 // No thread: decode here.
                 let st = stamp(path);
                 let d = crate::audio::load(path).ok().map(Arc::new)?;
@@ -224,7 +224,8 @@ impl PreviewLoader {
 
 impl Drop for PreviewLoader {
     /// The worker stops after its current packet (not joined: the editor
-    /// does not wait for it).
+    /// does not wait for it; the last plugin instance does, see
+    /// [`crate::jobs`]).
     fn drop(&mut self) {
         self.shared.latest.fetch_add(1, Ordering::AcqRel);
         self.shared.state().quit = true;
