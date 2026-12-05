@@ -68,7 +68,7 @@ dreist_dsp::fx::install_factory(NodeFactory { .. });   // optional: the app's ow
 
 - **Drags out of the window**: macOS and Windows only.
 - **Drops into the window**: macOS and Windows only.
-- **REX files**: macOS only.
+- **REX files**: macOS and Windows.
 
 ## Building and testing
 
