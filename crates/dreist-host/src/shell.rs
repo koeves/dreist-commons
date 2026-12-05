@@ -16,9 +16,7 @@ pub fn reveal<P: AsRef<Path>>(paths: &[P]) {
     if cfg!(target_os = "macos") {
         let _ = Command::new("open").arg("-R").args(paths.iter().map(AsRef::as_ref)).spawn();
     } else if cfg!(windows) {
-        let mut arg = std::ffi::OsString::from("/select,");
-        arg.push(first);
-        let _ = Command::new("explorer").arg(arg).spawn();
+        explorer_select(first);
     } else {
         let uris: Vec<String> = paths.iter().map(|p| file_uri(p.as_ref())).collect();
         let shown = Command::new("dbus-send")
@@ -35,6 +33,24 @@ pub fn reveal<P: AsRef<Path>>(paths: &[P]) {
         }
     }
 }
+
+/// Explorer's `/select,` argument for `path`: backslashes, and the path
+/// in quotes after the comma. Explorer reads its command line itself and
+/// opens Documents for a quoted `"/select,…"`, the form `Command::arg`
+/// gives an argument with spaces.
+#[cfg(any(windows, test))]
+fn select_arg(path: &Path) -> String {
+    format!("/select,\"{}\"", path.to_string_lossy().replace('/', "\\"))
+}
+
+#[cfg(windows)]
+fn explorer_select(path: &Path) {
+    use std::os::windows::process::CommandExt;
+    let _ = Command::new("explorer").raw_arg(select_arg(path)).spawn();
+}
+
+#[cfg(not(windows))]
+fn explorer_select(_: &Path) {}
 
 /// Put `text` on the clipboard (macOS `pbcopy`, Windows `clip`, Linux
 /// `wl-copy`, `xclip` or `xsel`, the first one there).
@@ -73,6 +89,12 @@ fn file_uri(p: &Path) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn explorer_selects_quoted_backslash_paths() {
+        assert_eq!(super::select_arg(std::path::Path::new("C:/Loops/.ACS1 Loops (128 BPM)")), r#"/select,"C:\Loops\.ACS1 Loops (128 BPM)""#);
+        assert_eq!(super::select_arg(std::path::Path::new(r"D:\x")), r#"/select,"D:\x""#);
+    }
+
     #[test]
     fn file_uris_escape_reserved_bytes() {
         assert_eq!(super::file_uri(std::path::Path::new("/a b/ü,x.wav")), "file:///a%20b/%C3%BC%2Cx.wav");
