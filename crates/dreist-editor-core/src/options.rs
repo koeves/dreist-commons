@@ -115,6 +115,15 @@ pub fn metronome_sound() -> String {
     Options::load().string("MetronomeSound", "Default")
 }
 
+/// Options key: samples' slice info is kept in the settings folder's
+/// `Slice Info` instead of next to the samples (off by default).
+pub const SLICE_INFO_OPTION: &str = "KeepSliceInfoInSettings";
+
+/// Where slice info lives under `o` (`dreist_engine::gsa::Places`).
+pub fn slice_info_places(o: &Options) -> dreist_engine::gsa::Places {
+    dreist_engine::gsa::Places { folder: settings_dir().map(|d| d.join("Slice Info")), keep: o.bool(SLICE_INFO_OPTION, false) }
+}
+
 /// The app's settings folder (the profile's: `~/Library/Application
 /// Support/<settings_dir>`, `%APPDATA%\\<settings_dir>`,
 /// `~/.config/<settings_dir>`; `dreist_formats::paths::settings_base`). On first use a

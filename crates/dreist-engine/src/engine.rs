@@ -823,6 +823,12 @@ impl Dreist {
         self.preview.is_some()
     }
 
+    /// The preview voice's sample (its address, to compare with the
+    /// editor's) and frame ([re:284040]), while it plays.
+    pub fn preview_playback(&self) -> Option<(usize, u32)> {
+        self.preview.as_ref().map(|p| (Arc::as_ptr(&p.data) as usize, p.pos as u32))
+    }
+
     fn render_preview(&mut self, l: &mut [f32], r: &mut [f32]) {
         let Some(pv) = self.preview.as_mut() else { return };
         let g = dreist_dsp::convert::gain_to_amp(self.preview_volume);
@@ -1275,15 +1281,25 @@ impl Dreist {
     /// [re:84504f] (`e_setCurrentTime` 0x1c): the
     /// transport position; the song resyncs when active,
     /// else every engine needs a resync. Stopped, it is also where the
-    /// next start begins.
+    /// next start begins. While the internal transport plays the song
+    /// jumps there at once (the original's editor only moves it while
+    /// stopped; this departs from it on purpose). While the host plays,
+    /// the host owns the position and this does nothing.
     pub fn set_current_time(&mut self, t: f64) {
         let t = t.max(0.0);
+        if self.playing && self.host_playing {
+            return;
+        }
         if t == self.ppq && (self.playing || t == self.locate) {
             return;
         }
         self.ppq = t;
         if self.song.active {
-            self.cursor = SongCursor::new();
+            if self.playing {
+                self.cursor.jump();
+            } else {
+                self.cursor = SongCursor::new();
+            }
         } else {
             for e in &mut self.engines {
                 e.state.needs_resync = true;
@@ -1506,12 +1522,16 @@ impl Dreist {
         let spbeat = self.sr as f64 * 60.0 / self.bpm;
         self.changes.clear();
         if self.song.active && self.playing {
+            // The user's changes from this block's messages reach the recorder
+            // first (the original reports them as they happen), so the song
+            // leaves the tracks they hold.
+            self.song_record_poll(self.ppq);
             let mut views = [EngineView::default(); 8];
             for (v, e) in views.iter_mut().zip(&self.engines) {
                 *v = EngineView { gate: e.state.gate, current_pattern: e.state.current_pattern };
             }
             let nv = self.engines.len().min(8);
-            self.cursor.cue(&self.song, self.ppq, n as u32, spbeat, &views[..nv], &mut self.changes);
+            self.cursor.cue(&self.song, self.ppq, n as u32, spbeat, &views[..nv], &mut self.songrec, self.scenes.bypass, &mut self.changes);
         }
         // Host MIDI at the block start.
         self.process_midi_in(n);
@@ -1688,11 +1708,13 @@ impl Dreist {
             }
             ChangeKind::Stop => self.msg_stop(c.engine, true),
             ChangeKind::Resync => {
-                // Song resync [re:662b0c].
+                // Song resync [re:662b0c]: song-sent for every engine, so
+                // the gates it closes are not the user's stops.
                 if self.song.active {
                     for e in &mut self.engines {
                         e.state.gate = false;
                     }
+                    self.rec_skip = [true; ENGINES];
                 }
             }
         }
@@ -1791,6 +1813,26 @@ impl Dreist {
         }
     }
 
+    /// Bypass track [re:2474f6] (the song's and the scenes', 8 = none): with
+    /// the song active, a new bypass engine with its gate off starts its
+    /// pattern and the previous one with its gate on stops (song-sent, not
+    /// recorded).
+    fn set_bypass_track(&mut self, track: usize) {
+        let old = self.scenes.bypass;
+        if track > crate::scene::NO_BYPASS || track == old {
+            return;
+        }
+        if track != crate::scene::NO_BYPASS && self.song.active && self.engines.get(track).is_some_and(|e| !e.state.gate) {
+            self.msg_phase(track, None, true);
+            self.rec_skip[track] = true;
+        }
+        if old != crate::scene::NO_BYPASS && self.song.active && self.engines.get(old).is_some_and(|e| e.state.gate) {
+            self.msg_stop(old, true);
+            self.rec_skip[old] = true;
+        }
+        self.scenes.bypass = track;
+    }
+
     /// [re:413596].
     fn scene_on(&mut self, scene: usize) {
         let Some((used, engines)) = self.scenes.scenes.get(scene).map(|s| (s.used, s.engines)) else { return };
@@ -1873,10 +1915,12 @@ impl Dreist {
                     // mean output, unipolar or bipolar as the source is.
                     let (avg, g) = (m.last_output, m.gain(&hm));
                     out.mod_out[k] = if self.host.unipolar[src::SLOT1 + k] { g * avg } else { ((avg + avg - 1.0) * g + 1.0) * 0.5 };
+                    out.mod_phase[k] = m.phase().unwrap_or(-1.0);
                 }
                 None => {
                     out.mod_params[k] = [-1.0; crate::modulation::MAX_PARAMS];
                     out.mod_out[k] = 0.0;
+                    out.mod_phase[k] = -1.0;
                 }
             }
         }
@@ -2310,9 +2354,15 @@ impl Dreist {
             let s = self.voices[i].slot;
             (s.engine, s.pad, s.layer, i)
         });
+        // The layer's newest playing voice so far (index, id).
+        let mut newest: Option<(usize, u32)> = None;
         for (k, &vi) in order.iter().enumerate() {
             self.run_voice(vi, n);
             let s = self.voices[vi].slot;
+            let v = &self.voices[vi];
+            if v.state == VoiceState::Playing && newest.is_none_or(|(_, id)| self.counter.wrapping_sub(v.id) < self.counter.wrapping_sub(id)) {
+                newest = Some((vi, v.id));
+            }
             let next = order.get(k + 1).map(|&j| self.voices[j].slot);
             let (layer_end, pad_end, engine_end) = match next {
                 None => (true, true, true),
@@ -2322,11 +2372,15 @@ impl Dreist {
             };
             let m = *self.voices[vi].voice.modulation();
             if layer_end {
-                // [re:b1312e]: the last voice of the layer in the order
-                // reports its modulated parameters (on the viewed pad).
-                if self.live.viewed == (s.engine as usize, s.pad as usize) {
-                    if let Some(lp) = self.live.layer_params_mut(s.engine as usize, s.pad as usize, s.layer as usize) {
-                        self.voices[vi].voice.live_params(lp);
+                // [re:b1312e]: the layer's newest playing voice reports its
+                // modulated parameters (on the viewed pad). Not simply the
+                // last in the order: finished voices whose effect tails
+                // still run keep their last values and can sit there.
+                if let Some((nv, _)) = newest.take() {
+                    if self.live.viewed == (s.engine as usize, s.pad as usize) {
+                        if let Some(lp) = self.live.layer_params_mut(s.engine as usize, s.pad as usize, s.layer as usize) {
+                            self.voices[nv].voice.live_params(lp);
+                        }
                     }
                 }
                 self.layer_stage(vi, s, &m, out_l, out_r);
@@ -2770,7 +2824,7 @@ fn load_engine(e: &dreist_formats::Engine, samples: &Path, sr: f32, solo_eng: bo
         pitch: row(n, "Pitch", 0.5),
         aux: aux_rows(n),
         sends: Default::default(),
-        mix: Mixable::new(n.f32("Gain").unwrap_or(EngineParam::Gain.default_value()), n.f32("Pan").unwrap_or(0.5)),
+        mix: Mixable::new(n.f32("Gain").unwrap_or(EngineParam::Gain.default_value()).clamp(0.0, 1.0), n.f32("Pan").unwrap_or(0.5).clamp(0.0, 1.0)),
         muted: false,
         fx: FxChain::from_node(n.children_of("EffectChain").next(), sr),
         route: Route::of(n),
@@ -2975,6 +3029,23 @@ mod tests {
         assert!(l.iter().all(|v| v.is_finite()));
     }
 
+    /// The preview voice reports its sample and frame while it plays, and
+    /// nothing once it ended (the slicer's play position, Dreist #165).
+    #[test]
+    fn preview_reports_its_position() {
+        let mut g = Dreist::empty(44_100.0, RenderOptions::default());
+        let data = std::sync::Arc::new(dreist_dsp::voice::SampleData { left: vec![0.5; 1000], right: None, sample_rate: 44_100.0 });
+        assert_eq!(g.preview_playback(), None);
+        g.start_preview_region(data.clone(), 100, 1000, false);
+        let (mut l, mut r) = (vec![0.0; 256], vec![0.0; 256]);
+        g.process(&mut l, &mut r);
+        assert_eq!(g.preview_playback(), Some((std::sync::Arc::as_ptr(&data) as usize, 356)));
+        for _ in 0..4 {
+            g.process(&mut l, &mut r);
+        }
+        assert_eq!(g.preview_playback(), None, "ended");
+    }
+
     /// [re:d45697] [re:37ad21]: each modulator slot reports the parameters
     /// its last block used and its output; an empty slot −1 and 0.
     #[test]
@@ -2993,6 +3064,46 @@ mod tests {
         assert!(outs.len() > 5, "the output moves: {outs:?}");
         assert!(snap.mod_out[0] >= 0.0 && snap.mod_out[0] <= 1.0);
         assert_eq!(snap.mod_params[1][0], -1.0, "empty slot");
+        assert!((0.0..1.0).contains(&snap.mod_phase[0]), "the LFO's phase: {}", snap.mod_phase[0]);
+        assert_eq!(snap.mod_phase[1], -1.0);
+    }
+
+    /// The live layer values keep following the modulation once the voice
+    /// pool is full of finished voices (effect tails): the newest playing
+    /// voice reports, not the last finished one.
+    #[test]
+    fn live_values_follow_a_full_voice_pool() {
+        use dreist_formats::LayerParam;
+        let dir = std::env::temp_dir().join(format!("dreist-livepool-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wav = dir.join("tone.wav");
+        let tone: Vec<f32> = (0..44100).map(|i| (i as f32 * 0.05).sin() * 0.5).collect();
+        crate::write_wav(&wav, 44_100, &tone, &tone).unwrap();
+        let cut = super::doc::attr_name(LayerParam::FilterCutoff.name(), crate::modulation::src::SLOT1).unwrap();
+        let xml = format!(
+            r#"<root version="3000"><Modulator name="Modulator0" Type="LFO" Rate_ActualParameter="0.7" /><Engine name="Engine0"><Pad name="Pad0"><Layer name="Layer0" version="3300" AudioFileName="{}" FilterCutoff="0.5" {cut}="0.5" /></Pad></Engine></root>"#,
+            wav.display()
+        );
+        let doc = dreist_formats::Node::parse(&xml).unwrap();
+        let mut g = Dreist::from_document(&doc, &dir, 44_100.0, RenderOptions::default(), &mut Default::default()).unwrap();
+        let (mut l, mut r) = (vec![0.0; 256], vec![0.0; 256]);
+        let mut snap = crate::livemod::LiveSnapshot::default();
+        let view = crate::livemod::LiveView { engine: 0, pad: 0, fx: None };
+        let mut late = std::collections::BTreeSet::new();
+        // A note every 21 blocks: after ~128 notes the pool holds only
+        // finished voices and the newest note.
+        for b in 0..4000 {
+            if b % 21 == 0 {
+                g.pad_hit(0, 0, 100, 0);
+            }
+            g.process(&mut l, &mut r);
+            g.fill_live(view, &mut snap);
+            if b >= 3000 {
+                late.insert((snap.layers[0][LayerParam::FilterCutoff as usize] * 1000.0) as i32);
+            }
+        }
+        assert!(g.voices.iter().filter(|v| v.state == dreist_dsp::voices::VoiceState::Tail).count() > 100, "the pool filled with finished voices");
+        assert!(late.len() > 20, "the cutoff still follows the LFO: {late:?}");
     }
 
     /// [re:b1312e] [re:169cd6]: the live layer values start at −1, follow
@@ -3075,6 +3186,43 @@ mod tests {
         assert!(run(&mut g, &mut l, &mut r).len() > 1, "steps while playing");
         g.stop();
         assert_eq!(run(&mut g, &mut l, &mut r).len(), 1, "holds its step after the stop");
+    }
+
+    /// The transport position moves while the internal transport plays the
+    /// song: the next block resyncs there. While the host plays it owns
+    /// the position.
+    #[test]
+    fn song_jumps_while_it_plays() {
+        use crate::song::{ChangeKind, SongPart};
+        let doc = dreist_formats::Node::parse(r#"<root version="3000"><Engine name="Engine0" /></root>"#).unwrap();
+        let mut g = Dreist::from_document(&doc, std::path::Path::new("."), 44_100.0, RenderOptions::default(), &mut Default::default()).unwrap();
+        g.song.active = true;
+        g.song.tracks = vec![vec![SongPart { start: 0.0, length: 4.0, pattern: 0, phase: 0.0, mute: false }, SongPart { start: 8.0, length: 4.0, pattern: 0, phase: 0.0, mute: false }]];
+        let (mut l, mut r) = (vec![0.0; 512], vec![0.0; 512]);
+        g.start();
+        for _ in 0..20 {
+            g.process(&mut l, &mut r);
+        }
+        let resynced = |g: &Dreist| g.changes.iter().any(|c| c.kind == ChangeKind::Resync);
+        assert!(!resynced(&g));
+        for t in [9.0, 2.0, 2.25, 0.5] {
+            g.set_current_time(t);
+            assert_eq!(g.ppq, t);
+            assert!(g.is_playing(), "keeps playing");
+            g.process(&mut l, &mut r);
+            assert!(resynced(&g), "jump to {t}");
+            assert!(g.ppq > t, "plays on from {t}: {}", g.ppq);
+            g.process(&mut l, &mut r);
+            assert!(!resynced(&g), "jump to {t} resyncs once");
+        }
+        g.stop();
+        g.set_transport(true, 120.0, Some(4.0));
+        g.process(&mut l, &mut r);
+        let at = g.ppq;
+        g.set_current_time(12.0);
+        assert_eq!(g.ppq, at, "the host owns the position");
+        g.process(&mut l, &mut r);
+        assert!(!resynced(&g));
     }
 
     #[test]

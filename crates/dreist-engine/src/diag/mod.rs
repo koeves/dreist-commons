@@ -23,8 +23,8 @@ use std::collections::VecDeque;
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::load::{DspLoad, LoadReading, rss_bytes};
@@ -88,9 +88,14 @@ pub fn monitor() -> Option<&'static Monitor> {
     MONITOR.get()
 }
 
-/// A number for a plugin instance (see [`monitor_for`]), never 0.
+/// Plugin instances alive (from [`instance_id`] to [`release`]).
+static LIVE: AtomicUsize = AtomicUsize::new(0);
+
+/// A number for a new plugin instance (see [`monitor_for`]), never 0. The
+/// instance calls [`release`] when it goes away.
 pub fn instance_id() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1);
+    LIVE.fetch_add(1, Relaxed);
     NEXT.fetch_add(1, Relaxed)
 }
 
@@ -106,11 +111,22 @@ pub fn monitor_for(id: u64) -> Option<&'static Monitor> {
     None
 }
 
-/// Instance `id` goes away: the next instance to ask reports.
+/// Instance `id` goes away: the next instance to ask reports. The last
+/// one stops the session's thread before it returns, because a host may
+/// unload the plugin's library right after (the thread would run code
+/// that is gone); the next [`start`] starts it again.
 pub fn release(id: u64) {
     if let Some(m) = MONITOR.get() {
         let _ = m.owner.compare_exchange(id, 0, Relaxed, Relaxed);
     }
+    if LIVE.fetch_sub(1, Relaxed) == 1 {
+        stop_thread();
+    }
+}
+
+/// Plugin instances that have not called [`release`] yet.
+pub fn instances() -> usize {
+    LIVE.load(Relaxed)
 }
 
 /// Ends a block when dropped (see [`Monitor::block`]).
@@ -190,6 +206,7 @@ mod thread {
 
     impl Stats {
         pub fn now() -> Stats {
+            #[cfg_attr(not(unix), allow(unused_mut))]
             let mut s = Stats::default();
             #[cfg(unix)]
             {
@@ -903,9 +920,32 @@ impl Recorder {
     }
 }
 
+/// Tests that start or stop the session's thread take this.
+#[cfg(test)]
+pub(crate) static THREAD_TEST: Mutex<()> = Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_last_instance_stops_the_session_thread_and_start_restarts_it() {
+        let _t = THREAD_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let running = || THREAD.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|t| !t.is_finished());
+        let (a, b) = (instance_id(), instance_id());
+        start("Diagtest", "1.2.3", Vec::new());
+        assert!(running());
+        release(a);
+        assert!(running(), "another instance is alive");
+        let t = Instant::now();
+        release(b);
+        assert!(THREAD.lock().unwrap_or_else(|e| e.into_inner()).is_none());
+        assert!(t.elapsed() < Duration::from_millis(500), "stopping waits for no poll interval");
+        let c = instance_id();
+        start("Diagtest", "1.2.3", Vec::new());
+        assert!(running());
+        release(c);
+    }
 
     #[test]
     fn events_read_as_text_and_json() {
@@ -975,6 +1015,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    // Unix only: Windows `moved()` is a no-op, so a second writer cannot
+    // follow the rotation; single-writer rotation is covered on every
+    // platform by `the_log_rotates_and_keeps_its_lines`.
+    #[cfg(unix)]
     #[test]
     fn two_writers_of_one_log_follow_its_rotation() {
         let dir = std::env::temp_dir().join(format!("dreist-diag-shared-{}", std::process::id()));
@@ -1092,19 +1136,49 @@ struct Session {
 
 static SESSION: OnceLock<Session> = OnceLock::new();
 
+/// The session's thread and its stop request (see [`stop_thread`]).
+static THREAD: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
+static STOP: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
+
+/// Start the session's thread unless it runs.
+fn start_thread() {
+    let mut t = THREAD.lock().unwrap_or_else(|e| e.into_inner());
+    if t.is_none() {
+        *STOP.0.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        *t = std::thread::Builder::new().name("diagnostics".into()).spawn(poll_loop).ok();
+    }
+}
+
+/// Stop the session's thread and wait for it.
+fn stop_thread() {
+    let Some(t) = THREAD.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
+    *STOP.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+    STOP.1.notify_all();
+    if t.thread().id() != std::thread::current().id() {
+        let _ = t.join();
+    }
+}
+
+/// Wait `d`, or less when the thread is asked to stop (true).
+fn wait_or_stop(d: Duration) -> bool {
+    let stop = STOP.0.lock().unwrap_or_else(|e| e.into_inner());
+    let (stop, _) = STOP.1.wait_timeout_while(stop, d, |s| !*s).unwrap_or_else(|e| e.into_inner());
+    *stop
+}
+
 /// Start the always-on diagnostics log for `app` (version `version`) in
 /// this process: the monitor, `<log folder>/<app>.log` with a `start` line
 /// (the system and `fields`), and a thread that records every 100 ms. The
-/// first call wins: every plugin instance and the standalone share it.
+/// first call wins: every plugin instance and the standalone share it. The
+/// thread stops with the last plugin instance ([`release`]) and starts again
+/// here.
 pub fn start(app: &str, version: &str, fields: Vec<(String, Value)>) -> &'static Monitor {
     start_session(app, version, fields, None)
 }
 
 fn start_session(app: &str, version: &str, fields: Vec<(String, Value)>, run: Option<&DebugArgs>) -> &'static Monitor {
     let monitor = enable();
-    let mut fresh = false;
     let session = SESSION.get_or_init(|| {
-        fresh = true;
         let dir = log_dir(app);
         if let Some(d) = &dir {
             remove_debug_logs(d, app);
@@ -1121,9 +1195,7 @@ fn start_session(app: &str, version: &str, fields: Vec<(String, Value)>, run: Op
         rec.write(e);
         Session { app: app.to_string(), version: version.to_string(), rec: Mutex::new(rec), run: OnceLock::new() }
     });
-    if fresh {
-        std::thread::Builder::new().name("diagnostics".into()).spawn(poll_loop).ok();
-    }
+    start_thread();
     let _ = session;
     monitor
 }
@@ -1152,7 +1224,9 @@ fn poll_loop() {
     let started = Instant::now();
     let (mut was_playing, mut last) = (false, 0.0f64);
     loop {
-        std::thread::sleep(poll_interval(monitor.playing(), session.run.get().is_some()));
+        if wait_or_stop(poll_interval(monitor.playing(), session.run.get().is_some())) {
+            return;
+        }
         if let Ok(mut r) = session.rec.lock() {
             r.poll();
         }

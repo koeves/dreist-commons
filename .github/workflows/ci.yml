@@ -27,6 +27,18 @@ env:
 # Intel) and Windows run on the release pull request (into main) and in the
 # release. A skipped job counts as passed for the branch rules.
 jobs:
+  deny:
+    # Known advisories, licences and crate sources of the dependencies
+    # (deny.toml). Runs on every pull request, docs-only ones too.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+        with:
+          tool: cargo-deny
+      - name: cargo deny
+        run: cargo deny --locked check
+
   changes:
     # Whether a pull request changes more than Markdown: a docs-only pull
     # request skips the build and test jobs. Anything but a pull request runs
@@ -35,7 +47,7 @@ jobs:
     outputs:
       code: ${{ steps.diff.outputs.code }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
       - id: diff
@@ -59,11 +71,11 @@ jobs:
     # dialogs) build and lint here too.
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: System packages
         run: |
           # The runners' mirror first, then the main Ubuntu archive: either one is sometimes down.
@@ -99,11 +111,11 @@ jobs:
     # The full suite, effect fingerprints included, and the AppKit window code.
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           components: clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Clippy
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Clippy (window)
@@ -123,9 +135,9 @@ jobs:
     # The full suite on Intel (x86_64): the apps ship universal macOS binaries.
     runs-on: macos-15-intel
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Test
         # The effect fingerprints hash float output, which differs on x86_64:
         # they are checked on Apple Silicon above, here non-fatal.
@@ -144,11 +156,11 @@ jobs:
     # The window code on Windows (x64), drags out of the window included.
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           components: clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Clippy (window)
         run: cargo clippy --locked -p dreist-gui --all-targets --features window -- -D warnings
       - name: Test (window)
@@ -166,7 +178,7 @@ jobs:
         os: ${{ (github.event_name != 'pull_request' || github.base_ref == 'main') && fromJSON('["ubuntu-24.04", "macos-15", "windows-latest"]') || fromJSON('["ubuntu-24.04"]') }}
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Shellcheck
         if: runner.os != 'Windows'
         run: |

@@ -387,6 +387,11 @@ impl Dreist {
                     self.msg_power(e as usize, vb(0));
                 }
             }
+            // [re:0152f9]: v0 on, index 0 the engine (off = none).
+            id::BYPASS_TRACK => {
+                let track = if vb(0) { usize::try_from(i(0)).unwrap_or(usize::MAX) } else { crate::scene::NO_BYPASS };
+                self.set_bypass_track(track);
+            }
             id::SONG_SET_ACTIVE => {
                 // Song active [re:733eb8]: off stops song recording, on resumes it
                 // while record is on.
@@ -1246,9 +1251,37 @@ mod tests {
         assert!(!g.previewing());
     }
 
+    /// Jumping the playing song with record off leaves no recorded or
+    /// retro parts: the jump's resync and the song's restarts are
+    /// song-sent, not the user's [re:ff4062].
+    #[test]
+    fn song_jumps_record_nothing() {
+        let p = dreist_formats::legacy::content_dir().join(dreist_formats::legacy::DEMO_FACTORY).join("Presets/Hollow.geist");
+        let Ok(proj) = dreist_formats::Project::load(&p) else { return };
+        let mut cache = crate::audio::SampleCache::default();
+        let Some(mut g) = Dreist::from_document(&proj.raw, &dreist_formats::model::samples_dir(&p), 44100.0, RenderOptions::default(), &mut cache) else { return };
+        g.post_message(Message::new(id::SONG_SET_ACTIVE, &[], &[1.0]));
+        g.start();
+        let (mut l, mut r) = (vec![0.0f32; 512], vec![0.0f32; 512]);
+        for _ in 0..200 {
+            g.process(&mut l, &mut r);
+        }
+        g.songrec.events.retain(|e| matches!(e, crate::songrec::SongEvent::NewRetro));
+        assert!(g.songrec.events.len() <= 1, "{:?}", g.songrec.events);
+        g.songrec.events.clear();
+        for t in [96.0, 8.0, 97.3, 40.5, 3.9, 0.0, 64.25, 63.75, 130.0, 12.0] {
+            g.set_current_time(t);
+            for _ in 0..100 {
+                g.process(&mut l, &mut r);
+            }
+            assert!(g.songrec.events.is_empty(), "jump to {t}: {:?}", g.songrec.events);
+            assert!((0..8).all(|k| !g.songrec.held(k)), "jump to {t}: a track is held");
+        }
+    }
+
     #[test]
     fn song_recording_reports_user_pattern_changes() {
-        let p = std::path::PathBuf::from(std::env::var("HOME").unwrap()).join(dreist_formats::legacy::CONTENT_DIR).join(dreist_formats::legacy::DEMO_FACTORY).join("Presets/Hollow.geist");
+        let p = dreist_formats::legacy::content_dir().join(dreist_formats::legacy::DEMO_FACTORY).join("Presets/Hollow.geist");
         let Ok(proj) = dreist_formats::Project::load(&p) else { return };
         let mut cache = crate::audio::SampleCache::default();
         let Some(mut g) = Dreist::from_document(&proj.raw, &dreist_formats::model::samples_dir(&p), 44100.0, RenderOptions::default(), &mut cache) else { return };
@@ -1266,6 +1299,139 @@ mod tests {
         }
         let started = g.songrec.events.iter().any(|e| matches!(e, crate::songrec::SongEvent::Started { track: 0, recording: true, .. }));
         assert!(started, "{:?}", g.songrec.events);
+    }
+
+    /// A one-engine document whose pattern 1 has a step, playing a song.
+    fn song_engine(parts: &[(f64, f64, usize)], looped: Option<(f64, f64)>) -> Dreist {
+        let doc = dreist_formats::Node::parse(r#"<root version="3000"><Engine name="Engine0" /></root>"#).unwrap();
+        let mut g = Dreist::from_document(&doc, std::path::Path::new("."), 44_100.0, RenderOptions::default(), &mut Default::default()).unwrap();
+        g.engines[0].patterns[1].tracks[0].steps[0].on = true;
+        g.song.replace_track(0, parts.iter().map(|&(start, length, pattern)| crate::song::SongPart { start, length, pattern, phase: 0.0, mute: false }).collect());
+        if let Some((a, b)) = looped {
+            g.set_song_loop(true, a, b);
+        }
+        g.post_message(Message::new(id::SONG_SET_ACTIVE, &[], &[1.0]));
+        let (mut l, mut r) = (vec![0.0f32; 512], vec![0.0f32; 512]);
+        g.process(&mut l, &mut r);
+        g
+    }
+
+    fn run_to(g: &mut Dreist, qn: f64) {
+        let (mut l, mut r) = (vec![0.0f32; 512], vec![0.0f32; 512]);
+        while g.song_position() < qn {
+            g.process(&mut l, &mut r);
+        }
+    }
+
+    /// [re:ff4062]: a user's pattern holds its track. The song leaves it
+    /// alone, also at its next part, until the transport stops; the next
+    /// play gives the track back to the song.
+    #[test]
+    fn user_patterns_hold_the_track_until_the_transport_stops() {
+        use crate::songrec::SongEvent;
+        let mut g = song_engine(&[(0.0, 4.0, 0), (4.0, 4.0, 0)], None);
+        g.start();
+        run_to(&mut g, 1.0);
+        g.songrec.events.clear();
+        g.post_message(Message::new(id::SELECT_PATTERN, &[0, -1, -1, 1], &[0.0]));
+        run_to(&mut g, 6.0);
+        let st = &g.engines[0].state;
+        assert_eq!((st.gate, st.current_pattern), (true, 1), "the song leaves the held track alone");
+        assert_eq!(g.songrec.open_capture(0), Some(1), "{:?}", g.songrec.events);
+        assert!(!g.songrec.events.iter().any(|e| matches!(e, SongEvent::Stopped { .. })), "{:?}", g.songrec.events);
+        g.stop();
+        assert_eq!(g.songrec.open_capture(0), None);
+        assert!(g.songrec.events.iter().any(|e| matches!(e, SongEvent::Stopped { track: 0, pattern: 1, .. })));
+        g.start_at(0.0);
+        run_to(&mut g, 1.0);
+        let st = &g.engines[0].state;
+        assert_eq!((st.gate, st.current_pattern), (true, 0), "the song plays the track again");
+        assert_eq!(g.songrec.open_capture(0), None);
+    }
+
+    /// [re:ff4062]: a loop wrap closes every capture and hands the track
+    /// back to the song.
+    #[test]
+    fn a_loop_wrap_hands_held_tracks_back() {
+        use crate::songrec::SongEvent;
+        let mut g = song_engine(&[(0.0, 4.0, 0)], Some((0.0, 4.0)));
+        g.start();
+        run_to(&mut g, 1.0);
+        g.post_message(Message::new(id::SELECT_PATTERN, &[0, -1, -1, 1], &[0.0]));
+        run_to(&mut g, 3.5);
+        assert_eq!(g.songrec.open_capture(0), Some(1));
+        g.songrec.events.clear();
+        let (mut l, mut r) = (vec![0.0f32; 512], vec![0.0f32; 512]);
+        while g.song_position() > 1.0 {
+            g.process(&mut l, &mut r);
+        }
+        run_to(&mut g, 0.5);
+        assert_eq!(g.songrec.open_capture(0), None);
+        assert!(g.songrec.events.contains(&SongEvent::Stopped { track: 0, pattern: 1, time: 4.0, recording: false }), "{:?}", g.songrec.events);
+        let st = &g.engines[0].state;
+        assert_eq!((st.gate, st.current_pattern), (true, 0), "the song plays the track again");
+    }
+
+    /// [re:2474f6] [re:ff4062]: the song leaves the bypass track playing
+    /// its own pattern (started when its gate is off), and takes it back
+    /// once the bypass ends.
+    #[test]
+    fn the_bypass_track_keeps_its_pattern() {
+        let mut g = song_engine(&[(4.0, 4.0, 0)], None);
+        g.engines[0].state.current_pattern = 1;
+        g.start();
+        run_to(&mut g, 1.0);
+        assert!(!g.engines[0].state.gate, "no part yet");
+        g.post_message(Message::new(id::BYPASS_TRACK, &[0], &[1.0]));
+        run_to(&mut g, 5.0);
+        let st = &g.engines[0].state;
+        assert_eq!((st.gate, st.current_pattern), (true, 1), "the song's part leaves the bypass track alone");
+        assert_eq!(g.scenes.bypass, 0);
+        assert!(!g.songrec.held(0), "song-sent, not recorded");
+        g.post_message(Message::new(id::BYPASS_TRACK, &[0], &[0.0]));
+        run_to(&mut g, 6.0);
+        assert_eq!(g.scenes.bypass, crate::scene::NO_BYPASS);
+        let st = &g.engines[0].state;
+        assert_eq!((st.gate, st.current_pattern), (true, 0), "the song takes the track back");
+    }
+
+    /// Hollow's scene 5 (Vocals Only) and back while the song plays: the
+    /// scenes hold their tracks, every open capture is what its engine
+    /// plays, the stop closes them all and the next play hands the tracks
+    /// back to the song.
+    #[test]
+    fn hollow_scene_captures_follow_what_plays() {
+        let Some(mut g) = hollow() else { return };
+        g.post_message(Message::new(id::SONG_SET_ACTIVE, &[], &[1.0]));
+        g.start();
+        let (mut l, mut r) = (vec![0.0f32; 512], vec![0.0f32; 512]);
+        let mut check = |g: &mut Dreist, blocks: usize| {
+            for _ in 0..blocks {
+                g.process(&mut l, &mut r);
+                for e in 0..8 {
+                    let st = &g.engines[e].state;
+                    let plays = match g.songrec.open_capture(e) {
+                        None => true,
+                        Some(crate::songrec::STOP_PART) => !st.gate,
+                        Some(p) => st.gate && st.current_pattern == p,
+                    };
+                    assert!(plays, "engine {e} at {:.2}: capture {:?}, gate {} pattern {}", g.song_position(), g.songrec.open_capture(e), st.gate, st.current_pattern);
+                }
+            }
+        };
+        check(&mut g, 1500);
+        for sc in [5.0f32, 0.0, 5.0] {
+            g.post_message(Message::new(id::SCENE_TRIGGER, &[], &[sc, 1.0]));
+            check(&mut g, 3);
+            g.post_message(Message::new(id::SCENE_TRIGGER, &[], &[sc, 0.0]));
+            check(&mut g, 200);
+        }
+        assert!((0..8).any(|e| g.songrec.open_capture(e).is_some()), "the scene holds tracks");
+        g.stop();
+        assert!((0..8).all(|e| g.songrec.open_capture(e).is_none()), "the stop closes every capture");
+        g.start();
+        check(&mut g, 400);
+        assert!((0..8).all(|e| !g.songrec.held(e)), "the song has every track again");
     }
 
     #[test]

@@ -59,7 +59,9 @@ baseview = { path = "vendor/baseview" }
 # (vendor/signalsmith-stretch/src/wrapper.cpp) for reproducible renders.
 # softbuffer whose macOS observer class has a name unique to each copy of
 # the library (vendor/softbuffer/src/backends/cg.rs): two plugins in one
-# host aborted it when the second opened its editor.
+# host aborted it when the second opened its editor. Its Windows DC thread
+# ends with the last surface (vendor/softbuffer/src/backends/win32.rs): a
+# host unloading the plugin left it running in unmapped code.
 [patch.crates-io]
 # cpal with ALSA periods of the requested size, two in the buffer
 # (vendor/cpal/src/host/alsa/mod.rs); apps patch it too.

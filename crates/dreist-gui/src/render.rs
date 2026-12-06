@@ -1704,10 +1704,11 @@ impl<'s> Renderer<'s> {
     /// 2. while a source is selected, the depth zone ([re:5d0d8e]) md / 2 + t
     ///    wide from the edge in colDepth: base .. base + depth, or with a
     ///    bipolar source (`polar`) the mirrored range around the base;
-    /// 3. the live position (`modPosition`, else the base value; panels
-    ///    set it every tick from the parameter's current transmod value
-    ///    [re:55a64c]): a 10° mark at 110 + 310·pos in colModulationPos,
-    ///    max(.3·md, 1) wide at the edge;
+    /// 3. on a modulated parameter (`modulated`), the live position
+    ///    (`modPosition`, else the base value; panels set it every tick
+    ///    from the parameter's current transmod value [re:55a64c]): a 10°
+    ///    mark at 110 + 310·pos in colModulationPos, max(.3·md, 1) wide at
+    ///    the edge;
     /// 4. while a source is selected, the depth handles ([re:2a7c51]): a
     ///    2 px line in colHandleBorder from the track's inner edge to the
     ///    rim at each zone end and (knobs over 32 px) a dot (md / 2 + t / 2)
@@ -1716,6 +1717,31 @@ impl<'s> Renderer<'s> {
     ///    inset max(t / 5, 1)) on the track;
     /// 6. a modulated parameter (`modulated`): a 1 px colDepth circle
     ///    (opaque) inset 1.
+    ///
+    /// With `optHandleLines` layers 2 and 4–6 change (the track's outer
+    /// edge at r_out = (w − md) / 2, its inner edge r_in = r_out − t, the
+    /// centre c = w / 2; a handle for value v with angular inset δ sits at
+    /// 110 + δ + v·(320 − 2δ), so its dot stays inside the sweep):
+    ///
+    /// 2. the depth zone only on the outer ring, opaque colDepth md / 2 wide
+    ///    from the edge, so the track keeps showing the value;
+    /// 6. a modulated parameter: a 1 px opaque colDepth arc on the rim along
+    ///    the sweep (not a full circle, so it stays clear of the bottom gap),
+    ///    drawn before the handles;
+    /// 5. while a source is selected, the value handle's line first: 2 px
+    ///    colHandleBorder from the value handle (small knobs: from r_in) to
+    ///    c − 1, under the depth handles;
+    /// 4. while a source is selected, at the zone's end (with `polar` also its
+    ///    mirror, when it differs from the end; at the base while the depth
+    ///    is 0, so it can be grabbed): a 2 px colHandleBorder line from
+    ///    max(r_dot − L, r_in + 1) to c − 1 (L = md / 2 + t / 2 − 1, the
+    ///    value line's length) and, knobs
+    ///    over 32 px, a dot d = max(c − r_out − .5, 3) across at r_dot =
+    ///    r_out + d / 2 that fills the ring (colHandleFill inset max(.2·d, .6),
+    ///    δ = asin((d / 2 + .5) / r_dot));
+    /// 5. on top, knobs over 32 px: the value handle's dot at radius c − md /
+    ///    2 − t / 2 (δ = asin(max(t / 2 + .5 − (t + 1) / 3, 0) / radius), 2°
+    ///    on small knobs).
     fn transmod_knob_layers(&self, p: &mut Painter, c: &Ctrl) {
         let st = self.style(c);
         let s = self.styles;
@@ -1753,6 +1779,9 @@ impl<'s> Renderer<'s> {
                 p.stroke_arc(track, 270.0, 270.0 - v - ARC_START, false, alt, thick);
             }
         }
+        if opt_bool(s, st, c, "optHandleLines", false) {
+            return self.transmod_knob_handle_lines(p, c, secondary && has);
+        }
         // 2: depth zone.
         if secondary && has {
             let tz = md * 0.5 + thick;
@@ -1765,8 +1794,9 @@ impl<'s> Renderer<'s> {
             return;
         }
         // 3: live modulation position (without a `modPosition`, the base
-        // value: what an unmodulated parameter's panel reports).
-        {
+        // value), only on a modulated parameter: the original draws it on
+        // every knob, where an unplayed layer's mark sits at 0.
+        if c.attr_bool("modulated", false) {
             let pos = c.attr("modPosition").and_then(|v| v.trim().parse::<f32>().ok()).unwrap_or(base);
             let tm = (md * 0.3).max(1.0);
             let col = s.colour(st, "colModulationPos", std_col("Red"));
@@ -1805,6 +1835,82 @@ impl<'s> Renderer<'s> {
         if c.attr_bool("modulated", false) {
             let d = s.colour(st, "colDepth", std_col("StandardControlHighlight"));
             p.stroke_ellipse(RectF::new(1.0, 1.0, b.w - 2.0, b.h - 2.0), Colour { a: 255, ..d }, 1.0);
+        }
+    }
+
+    /// `optHandleLines`: layers 2–6 of [`Self::transmod_knob_layers`] over
+    /// the ring and the track. `zone` is true while a source with a depth is
+    /// selected.
+    fn transmod_knob_handle_lines(&self, p: &mut Painter, c: &Ctrl, zone: bool) {
+        let st = self.style(c);
+        let s = self.styles;
+        let b = Self::bounds(c);
+        let w = b.w;
+        let thick = c.attr_f32("realDialThickness", 0.2) * w;
+        let md = c.attr_f32("realModDim", 0.25) * w;
+        let half = thick * 0.5;
+        let (cx, cy) = (b.w * 0.5, b.h * 0.5);
+        let small = c.rect.w <= 32 || c.rect.h <= 32;
+        let secondary = c.attr("editingDepth") == Some("true");
+        let modulated = c.attr_bool("modulated", false);
+        let polar = c.attr_bool("polar", false);
+        let (base, end, mirror, _) = transmod_values(c);
+        let angle = |v: f32| ARC_START + v.clamp(0.0, 1.0) * ARC_SWEEP;
+        let handle_angle = |v: f32, dlt: f32| (ARC_START + dlt + v.clamp(0.0, 1.0) * (ARC_SWEEP - 2.0 * dlt)).to_radians();
+        let depth = Colour { a: 255, ..s.colour(st, "colDepth", std_col("StandardControlHighlight")) };
+        // 2: depth zone, only on the outer ring.
+        if zone {
+            let zw = md * 0.5;
+            let (from, to) = if polar { (angle(mirror), angle(end)) } else { (angle(base), angle(end)) };
+            p.stroke_arc(b.inset(zw * 0.5), from, (to - from).abs(), to >= from, depth, zw);
+        }
+        if !c.enabled {
+            return;
+        }
+        // 3: live modulation position.
+        if modulated {
+            let pos = c.attr("modPosition").and_then(|v| v.trim().parse::<f32>().ok()).unwrap_or(base);
+            let tm = (md * 0.3).max(1.0);
+            let col = s.colour(st, "colModulationPos", std_col("Red"));
+            p.stroke_arc(b.inset(tm * 0.5), pos.clamp(0.0, 1.0) * 310.0 + 110.0, 10.0, true, col, tm);
+            // 6: an arc on the rim along the sweep, under the handles.
+            p.stroke_arc(b.inset(0.5), ARC_START, ARC_SWEEP, true, depth, 1.0);
+        }
+        let ring = s.colour(st, "colHandleBorder", Colour::WHITE);
+        let fill = s.colour(st, "colHandleFill", Colour::BLACK);
+        let r_out = (w - md) * 0.5;
+        let r_in = r_out - thick;
+        let rim = cx - 1.0;
+        let rad = cx - (md * 0.5 + half);
+        let ray = |p: &mut Painter, a: f32, r0: f32| p.line(cx + a.cos() * r0, cy + a.sin() * r0, cx + a.cos() * rim, cy + a.sin() * rim, ring, 2.0);
+        // 5: the value handle's line, under the depth handles.
+        let vdlt = if small { 2.0 } else { ((half + 0.5 - (thick + 1.0) / 3.0).max(0.0) / rad).min(1.0).asin().to_degrees() };
+        let va = handle_angle(base, vdlt);
+        if secondary {
+            ray(p, va, if small { r_in } else { rad });
+        }
+        // 4: depth handles, also at the base while the depth is 0.
+        if secondary {
+            let d = (cx - r_out - 0.5).max(3.0);
+            let r_dot = r_out + d * 0.5;
+            let dlt = ((d * 0.5 + 0.5) / r_dot).min(1.0).asin().to_degrees();
+            let r0 = (r_dot - (rim - rad)).max(r_in + 1.0);
+            let ends: &[f32] = if polar && (mirror - end).abs() >= 1e-6 { &[end, mirror] } else { &[end] };
+            for &v in ends {
+                let a = handle_angle(v, dlt);
+                ray(p, a, r0);
+                if !small {
+                    let r = RectF::new(cx + a.cos() * r_dot - d * 0.5, cy + a.sin() * r_dot - d * 0.5, d, d);
+                    p.fill_ellipse(r, ring);
+                    p.fill_ellipse(r.inset((d * 0.2).max(0.6)), fill);
+                }
+            }
+        }
+        // 5: the value handle's dot on top.
+        if !small {
+            let r = RectF::new(va.cos() * rad + cx - half, cy + va.sin() * rad - half, thick, thick);
+            p.fill_ellipse(r, ring);
+            p.fill_ellipse(r.inset((half * 0.4).max(1.0)), fill);
         }
     }
 
@@ -1864,8 +1970,13 @@ impl<'s> Renderer<'s> {
     /// [re:108df2]: the live modulation mark of a transmod slider, drawn
     /// before the handle: a full-width bar floor(hs / 4) tall from the
     /// handle centre at the live position (`modPosition`, else the base
-    /// value), in colModulationPos.
+    /// value), in colModulationPos. Only on a modulated parameter (the
+    /// original draws it on every slider, where an unplayed layer's mark
+    /// sits at 0 over the strip).
     fn transmod_slider_mark(&self, p: &mut Painter, c: &Ctrl, base: f32, hs: f32) {
+        if !c.attr_bool("modulated", false) {
+            return;
+        }
         let st = self.style(c);
         let (w, h) = (c.rect.w as f32, c.rect.h as f32);
         let pos = c.attr("modPosition").and_then(|v| v.trim().parse::<f32>().ok()).unwrap_or(base).clamp(0.0, 1.0);
@@ -1884,10 +1995,28 @@ impl<'s> Renderer<'s> {
     /// across the whole width and a strip-wide disc on the strip
     /// (colHandleBorder, colHandleFill inset round(ceil(w / 8) / 2)). Then
     /// the handle ([re:bf1a22]) and, for a modulated parameter
-    /// (`modulated`), a 1 px opaque colDepth frame inset 1.
+    /// (`modulated`), a 1 px opaque colDepth frame on the outer edge, so it
+    /// lines up with the depth zone (the original insets it by 1, which
+    /// leaves it inside the track on the left and inside the strip on the
+    /// right).
+    ///
+    /// With `optHandleLines` (yc(v) = trunc((1 − v)·(h − hs)) + hs / 2, the
+    /// main track main_w wide, L = w − 1 − main_w / 2): the depth zone only
+    /// on the strip, opaque colDepth; the live position a notch over the
+    /// outer 60 % of the strip (max(round(.6·strip), 1) wide, max(floor(hs /
+    /// 4), 2) tall, centred on yc(pos)); the frame under the handles; while a
+    /// source is selected a 2 px colHandleBorder line from main_w / 2 to
+    /// w − 1 at the handle's centre, then at the zone's end (`polar`: also
+    /// its mirror, when it differs; at the base while the depth is 0) a 2 px
+    /// colHandleBorder line from max(main_w + d / 2 − L, 0) to w − 1 and a
+    /// disc d = strip − .5 across on the strip (colHandleFill inset
+    /// max(.2·d, .6)), over the value line; then the handle.
     fn transmod_slider_layers(&self, p: &mut Painter, c: &Ctrl, main_x: f32, strip: RectF, hs: f32) {
         let st = self.style(c);
         let s = self.styles;
+        if opt_bool(s, st, c, "optHandleLines", false) {
+            return self.transmod_slider_handle_lines(p, c, main_x, strip, hs);
+        }
         let (w, h) = (c.rect.w as f32, c.rect.h as f32);
         let secondary = c.attr("editingDepth") == Some("true");
         let polar = c.attr_bool("polar", false);
@@ -1920,8 +2049,61 @@ impl<'s> Renderer<'s> {
         p.fill_ellipse(r.inset((w * 0.125).ceil()), dot);
         if c.attr_bool("modulated", false) {
             let d = s.colour(st, "colDepth", std_col("StandardControlHighlight"));
-            p.stroke_rect(RectF::new(1.5, 1.5, w - 3.0, h - 3.0), Colour { a: 255, ..d }, 1.0);
+            p.stroke_rect(RectF::new(0.5, 0.5, w - 1.0, h - 1.0), Colour { a: 255, ..d }, 1.0);
         }
+    }
+
+    /// `optHandleLines` layers of [`Self::transmod_slider_layers`].
+    fn transmod_slider_handle_lines(&self, p: &mut Painter, c: &Ctrl, main_x: f32, strip: RectF, hs: f32) {
+        let st = self.style(c);
+        let s = self.styles;
+        let (w, h) = (c.rect.w as f32, c.rect.h as f32);
+        let secondary = c.attr("editingDepth") == Some("true");
+        let modulated = c.attr_bool("modulated", false);
+        let polar = c.attr_bool("polar", false);
+        let (base, end, mirror, has) = transmod_values(c);
+        let ring = s.colour(st, "colHandleBorder", Colour::WHITE);
+        let dot = s.colour(st, "colHandleFill", Colour::BLACK);
+        let depth = Colour { a: 255, ..s.colour(st, "colDepth", std_col("StandardControlHighlight")) };
+        let yc = |v: f32| ((1.0 - v.clamp(0.0, 1.0)) * (h - hs)).trunc() + hs * 0.5;
+        let hy = ((1.0 - base) * (h - hs)).trunc();
+        let main_w = strip.x - main_x;
+        let sw = strip.w;
+        if secondary {
+            let ind = s.colour(st, "colModulationIndication", std_col("StandardControlHighlight")).with_alpha(0.2);
+            p.fill_rect(strip, ind);
+            if has {
+                let (y0, y1) = if polar { (yc(mirror), yc(end)) } else { (yc(base), yc(end)) };
+                p.fill_rect(RectF::new(strip.x, y0.min(y1), sw, (y1 - y0).abs()), depth);
+            }
+        }
+        if modulated {
+            let pos = c.attr("modPosition").and_then(|v| v.trim().parse::<f32>().ok()).unwrap_or(base);
+            let nh = (hs * 0.25).floor().max(2.0);
+            let nw = (sw * 0.6).round().max(1.0);
+            let col = s.colour(st, "colModulationPos", std_col("Red"));
+            p.fill_rect(RectF::new(strip.x + sw - nw, yc(pos) - nh * 0.5, nw, nh), col);
+            p.stroke_rect(RectF::new(0.5, 0.5, w - 1.0, h - 1.0), depth, 1.0);
+        }
+        let x1 = w - 1.0;
+        if secondary {
+            let x0 = main_x + main_w * 0.5;
+            p.fill_rect(RectF::new(x0, yc(base) - 1.0, x1 - x0, 2.0), ring);
+            let d = sw - 0.5;
+            let l = x1 - (main_x + main_w * 0.5);
+            let x0 = (strip.x + d * 0.5 - l).max(0.0);
+            let ends: &[f32] = if polar && (mirror - end).abs() >= 1e-6 { &[end, mirror] } else { &[end] };
+            for &v in ends {
+                let y = yc(v);
+                p.fill_rect(RectF::new(x0, y - 1.0, x1 - x0, 2.0), ring);
+                let r = RectF::new(strip.x, y - d * 0.5, d, d);
+                p.fill_ellipse(r, ring);
+                p.fill_ellipse(r.inset((d * 0.2).max(0.6)), dot);
+            }
+        }
+        let r = RectF::new(0.0, hy, w - (w * c.attr_f32("realModDim", 0.25)).round(), hs);
+        p.fill_ellipse(r, ring);
+        p.fill_ellipse(r.inset((w * 0.125).ceil()), dot);
     }
 
     /// [re:0c57f8] + handle [re:a65320]. Opt-in: `enumHandleShape="Rect"`
@@ -2932,6 +3114,8 @@ mod tests {
         let s = sheet(&[("T", "CtrlTransmodStyle", tm)]);
         let mut c = ctrl("CtrlTransmodSlider", "T", 20, 100, &[("realModDim", "0.3"), ("modPosition", "0.1")]);
         c.value = 0.9;
+        assert_ne!(px(&draw(&s, &c), 20, 17, 85), [255, 0, 0], "no mark on an unmodulated slider");
+        c.set_attr("modulated", "true".into());
         let px = draw(&s, &c);
         let at = |x: usize, y: usize| px[(y * 20 + x) * 4..(y * 20 + x) * 4 + 3].to_vec();
         // hs = 14, the bar at 7 + trunc(0.9 · 86) = 84, 3 px tall, across
@@ -3788,6 +3972,142 @@ mod tests {
         assert_eq!(px(&a, 16, 2, 50)[0], 255, "the zone between the handle and the end");
     }
 
+    fn handle_lines_sheet() -> StyleSheet {
+        let st: Vec<(&str, &str)> = TRANSMOD.iter().copied().chain([("optTransmodLayers", "true"), ("optModStrip", "true"), ("optHandleLines", "true")]).collect();
+        sheet(&[("T", "CtrlTransmodStyle", &st)])
+    }
+
+    fn is_red(p: [u8; 3]) -> bool {
+        p[0] > 200 && p[1] < 60 && p[2] < 60
+    }
+
+    fn is_white(p: [u8; 3]) -> bool {
+        p.iter().all(|&v| v > 200)
+    }
+
+    #[test]
+    fn handle_lines_are_opt_in() {
+        let st: Vec<(&str, &str)> = TRANSMOD.iter().copied().chain([("optTransmodLayers", "true"), ("optModStrip", "true")]).collect();
+        let plain = sheet(&[("T", "CtrlTransmodStyle", &st)]);
+        let lines = handle_lines_sheet();
+        let k = ctrl("CtrlTransmodKnob", "T", 60, 60, &[("editingDepth", "true"), ("baseValue", "0.5"), ("modDepth", "0.25"), ("modulated", "true")]);
+        assert_ne!(draw(&plain, &k), draw(&lines, &k));
+        let sl = ctrl("CtrlTransmodSlider", "T", 16, 100, &[("editingDepth", "true"), ("baseValue", "0.2"), ("modDepth", "0.5"), ("modulated", "true")]);
+        assert_ne!(draw(&plain, &sl), draw(&lines, &sl));
+    }
+
+    #[test]
+    fn handle_lines_knob_zone_only_on_the_ring() {
+        let s = handle_lines_sheet();
+        let a = draw(&s, &ctrl("CtrlTransmodKnob", "T", 60, 60, &[("editingDepth", "true"), ("baseValue", "0.5"), ("modDepth", "0.25"), ("polar", "true")]));
+        // r_out = (60 − 15) / 2 = 22.5: no zone inside the ring.
+        let mut zone = 0;
+        for y in 0..60 {
+            for x in 0..60 {
+                if is_red(px(&a, 60, x, y)) {
+                    let r = ((x as f32 + 0.5 - 30.0).powi(2) + (y as f32 + 0.5 - 30.0).powi(2)).sqrt();
+                    assert!(r > 21.5, "zone over the track at ({x}, {y}), r = {r}");
+                    zone += 1;
+                }
+            }
+        }
+        assert!(zone > 50, "a zone on the ring: {zone}");
+        // The track keeps the value: colAltFill on the track at 180°.
+        assert_eq!(px(&a, 60, 13, 30), [0, 255, 0]);
+    }
+
+    #[test]
+    fn handle_lines_knob_border_follows_the_sweep() {
+        let s = handle_lines_sheet();
+        let mut c = ctrl("CtrlTransmodKnob", "T", 60, 60, &[("modulated", "true")]);
+        c.value = 0.5;
+        let a = draw(&s, &c);
+        assert!(is_red(px(&a, 60, 0, 30)), "the border on the left rim");
+        for x in 26..34 {
+            assert!(!is_red(px(&a, 60, x, 59)), "no border across the bottom gap at x {x}");
+        }
+    }
+
+    #[test]
+    fn handle_lines_value_line_while_editing() {
+        let s = handle_lines_sheet();
+        // Base .5 sits at 270° (the inset is symmetric): the line from the
+        // handle up to c − 1 = 29, one pixel short of the edge (a depth moves
+        // the depth dot off it).
+        let a = draw(&s, &ctrl("CtrlTransmodKnob", "T", 60, 60, &[("editingDepth", "true"), ("baseValue", "0.5"), ("modDepth", "0.25")]));
+        assert!(is_white(px(&a, 60, 30, 2)), "the line in the ring");
+        assert!(is_white(px(&a, 60, 30, 4)));
+        assert!(!is_white(px(&a, 60, 30, 0)), "not up to the edge");
+        let mut c = ctrl("CtrlTransmodKnob", "T", 60, 60, &[("modulated", "true")]);
+        c.value = 0.5;
+        assert!(!is_white(px(&draw(&s, &c), 60, 30, 4)), "no line without a selected source");
+        // Small knobs: the line only, from the track's inner edge.
+        let small = draw(&s, &ctrl("CtrlTransmodKnob", "T", 30, 30, &[("editingDepth", "true"), ("baseValue", "0.5")]));
+        assert!(is_white(px(&small, 30, 15, 5)), "the small knob's line on the track");
+        assert!(!is_white(px(&small, 30, 15, 0)));
+    }
+
+    #[test]
+    fn handle_lines_depth_dot_inside_the_ring() {
+        let s = handle_lines_sheet();
+        let a = draw(&s, &ctrl("CtrlTransmodKnob", "T", 60, 60, &[("editingDepth", "true"), ("baseValue", "0.5"), ("modDepth", "0.25")]));
+        // d = 7 at r_dot = 26, its angle inset asin(4 / 26).
+        let dlt = (4.0f32 / 26.0).asin().to_degrees();
+        let ang = (ARC_START + dlt + 0.75 * (ARC_SWEEP - 2.0 * dlt)).to_radians();
+        let (x, y) = (30.0 + ang.cos() * 26.0, 30.0 + ang.sin() * 26.0);
+        assert_eq!(px(&a, 60, x as usize, y as usize), [0, 0, 0], "the dot's fill");
+        for y in 0..60 {
+            for x in 0..60 {
+                let r = ((x as f32 + 0.5 - 30.0).powi(2) + (y as f32 + 0.5 - 30.0).powi(2)).sqrt();
+                if r > 30.0 {
+                    assert!(!is_white(px(&a, 60, x, y)), "white past the edge at ({x}, {y})");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn handle_lines_depth_handle_with_no_depth() {
+        let s = handle_lines_sheet();
+        // Knob, base .5 (270°), depth 0: the dot (d = 7) at r_dot = 26 above
+        // the centre, over the value line: its ring at x 27 and 32, its
+        // black centre at (30, 4).
+        let a = draw(&s, &ctrl("CtrlTransmodKnob", "T", 60, 60, &[("editingDepth", "true"), ("baseValue", "0.5"), ("modDepth", "0")]));
+        assert!(is_white(px(&a, 60, 27, 4)) && is_white(px(&a, 60, 32, 4)), "the dot's ring");
+        assert_eq!(px(&a, 60, 30, 4), [0, 0, 0], "the dot's centre over the value line");
+        // Slider, base .2, depth 0: the disc (d = 3.5) on the strip at yc(.2)
+        // = 76, over the 2 px value line (y 75..77), its centre dark.
+        let a = draw(&s, &ctrl("CtrlTransmodSlider", "T", 16, 100, &[("editingDepth", "true"), ("baseValue", "0.2"), ("modDepth", "0")]));
+        assert!(px(&a, 16, 13, 74).iter().all(|&v| v > 180) && px(&a, 16, 13, 77).iter().all(|&v| v > 180), "the disc on the strip");
+        assert!(px(&a, 16, 13, 75).iter().all(|&v| v < 100) || px(&a, 16, 13, 76).iter().all(|&v| v < 100), "the disc's centre over the value line");
+        assert!(!is_white(px(&a, 16, 13, 72)), "only around the base");
+    }
+
+    #[test]
+    fn handle_lines_slider_notch_zone_and_ends() {
+        let s = handle_lines_sheet();
+        let yellow = |p: [u8; 3]| p[0] > 200 && p[1] > 200 && p[2] < 60;
+        // 16 wide: main 12, strip 4, hs 12; the notch 2 wide at x 14,
+        // 3 tall around yc(.5) = 50, under the 1 px frame at x 15.
+        let mut c = ctrl("CtrlTransmodSlider", "T", 16, 100, &[("modulated", "true")]);
+        c.value = 0.5;
+        let a = draw(&s, &c);
+        assert!(yellow(px(&a, 16, 14, 50)), "the notch on the strip's outer part");
+        assert!(!yellow(px(&a, 16, 12, 50)) && !yellow(px(&a, 16, 13, 50)), "not on its inner part");
+        assert!(!yellow(px(&a, 16, 2, 49)), "not across the main track");
+        assert!(!is_white(px(&a, 16, 13, 50)), "no value line without a selected source");
+        // Base .2, end .7: yc(.7) = 32, the zone on the strip only.
+        let a = draw(&s, &ctrl("CtrlTransmodSlider", "T", 16, 100, &[("editingDepth", "true"), ("baseValue", "0.2"), ("modDepth", "0.5")]));
+        assert!(is_red(px(&a, 16, 13, 50)), "the zone on the strip");
+        assert!(!is_red(px(&a, 16, 2, 50)), "not over the main track");
+        assert!(is_white(px(&a, 16, 10, 31)), "the end's line");
+        assert!(!is_white(px(&a, 16, 2, 31)), "no full-width line");
+        assert!(px(&a, 16, 13, 32).iter().all(|&v| v < 40), "the end's disc on the strip");
+        // The value line at the handle's centre yc(.2) = 76, out to w − 1.
+        assert!(is_white(px(&a, 16, 13, 75)) && is_white(px(&a, 16, 14, 76)));
+        assert!(!is_white(px(&a, 16, 15, 76)), "not up to the edge");
+    }
+
     #[test]
     fn framed_scroll_thumbs_inset_two() {
         let st = [("colFill", "0, 0, 0, 0"), ("colAltFill", "0, 255, 0, 255"), ("colAltBorder", "255, 0, 0, 255"), ("realCornerRounding", "3"), ("optFramedThumb", "true")];
@@ -3827,12 +4147,15 @@ mod tests {
         let yellow = |px: &[u8]| px.chunks(4).filter(|p| p[0] > 200 && p[1] > 200 && p[2] < 60).count();
         let mut c = ctrl("CtrlTransmodKnob", "T", 60, 60, &[]);
         c.value = 0.5;
+        assert_eq!(yellow(&draw(&s, &c)), 0, "no mark on an unmodulated knob");
+        c.set_attr("modulated", "true".into());
         let at_value = draw(&s, &c);
         assert!(yellow(&at_value) > 0, "the mark at the value");
-        // The mark at 270° (top centre) for 0.5: 115 + 310 · .5.
-        assert_eq!(px(&at_value, 60, 30, 1), [255, 255, 0]);
+        // The mark at 270° (top centre) for 0.5: 115 + 310 · .5, inside
+        // the modulated circle at the rim.
+        assert_eq!(px(&at_value, 60, 30, 3), [255, 255, 0]);
         c.set_attr("modPosition", "0".into());
-        assert_ne!(px(&draw(&s, &c), 60, 30, 1), [255, 255, 0], "a given position wins");
+        assert_ne!(px(&draw(&s, &c), 60, 30, 3), [255, 255, 0], "a given position wins");
     }
 
     #[test]

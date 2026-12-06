@@ -65,6 +65,7 @@ One archive per system, `<App>-v<version>-<system>.zip` (Linux `.tar.gz`, keepin
 
 - Built with [clap-wrapper](https://github.com/free-audio/clap-wrapper) v0.18.0 (MIT), Apple's [AudioUnitSDK](https://github.com/apple/AudioUnitSDK) 1.1.0 (Apache-2.0) and the [CLAP SDK](https://github.com/free-audio/clap) 1.2.10 (MIT), each fetched at a pinned commit.
 - The `.component` carries the app's `.clap` in `Contents/PlugIns` and runs it from there.
+- `auv2/patches/` holds our fixes to clap-wrapper, applied to every build, each with its reason at the top.
 - AU type `aumu` (instrument), manufacturer `Drst` (Dreist), one subtype per app.
 - Universal like the CLAP it wraps, signed ad-hoc or with `--sign <identity>` (hardened runtime and timestamp).
 - Needs Xcode's command line tools, CMake and git.

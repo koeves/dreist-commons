@@ -362,7 +362,7 @@ mod tests {
     /// Pads routed to a sub output are part of the stereo mixdown.
     #[test]
     fn mixdown_includes_sub_outputs() {
-        let p = std::path::PathBuf::from(std::env::var("HOME").unwrap()).join(dreist_formats::legacy::CONTENT_DIR).join(dreist_formats::legacy::DEMO_FACTORY).join("Presets/Hollow.geist");
+        let p = dreist_formats::legacy::content_dir().join(dreist_formats::legacy::DEMO_FACTORY).join("Presets/Hollow.geist");
         let Ok(mut proj) = dreist_formats::Project::load(&p) else { return };
         fn route(n: &mut Node) {
             if n.class == "Pad" {
@@ -378,7 +378,7 @@ mod tests {
 
     #[test]
     fn exports_the_current_pattern_looped() {
-        let p = std::path::PathBuf::from(std::env::var("HOME").unwrap()).join(dreist_formats::legacy::CONTENT_DIR).join(dreist_formats::legacy::DEMO_FACTORY).join("Presets/Hollow.geist");
+        let p = dreist_formats::legacy::content_dir().join(dreist_formats::legacy::DEMO_FACTORY).join("Presets/Hollow.geist");
         let Ok(proj) = dreist_formats::Project::load(&p) else { return };
         let dir = std::env::temp_dir().join(format!("dreist-export-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();

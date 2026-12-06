@@ -583,7 +583,7 @@ pub fn mirror_message(doc: &mut Node, m: &Message) {
                 let pat = eng.child_mut_or_insert("StepPattern", &format!("StepPattern{pi}"));
                 match m.kind {
                     id::SET_PATTERN_STEP_COUNT => {
-                        pat.set("PatternSteps", (v(0) as i32).clamp(1, 1024));
+                        pat.set("PatternSteps", (v(0) as i32).clamp(1, crate::pattern::MAX_STEPS as i32));
                         return;
                     }
                     id::SET_PATTERN_STEP_LENGTH => {
