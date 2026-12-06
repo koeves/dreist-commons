@@ -33,7 +33,9 @@ use crate::prelude::{
 use crate::util::permit_alloc;
 use crate::wrapper::state;
 use crate::wrapper::util::buffer_management::{BufferManager, ChannelPointers};
-use crate::wrapper::util::{clamp_input_event_timing, clamp_output_event_timing, process_wrapper};
+use crate::wrapper::util::{
+    catch_process_panic, clamp_input_event_timing, clamp_output_event_timing, process_wrapper,
+};
 
 // Alias needed for the VST3 attribute macro
 use vst3_sys as vst3_com;
@@ -55,886 +57,10 @@ impl<P: Vst3Plugin> Wrapper<P> {
     pub fn new() -> Box<Self> {
         Self::allocate(WrapperInner::new())
     }
-}
-
-impl<P: Vst3Plugin> Drop for Wrapper<P> {
-    fn drop(&mut self) {
-        nih_debug_assert_eq!(Arc::strong_count(&self.inner), 1);
-    }
-}
-
-impl<P: Vst3Plugin> IPluginBase for Wrapper<P> {
-    unsafe fn initialize(&self, _context: *mut c_void) -> tresult {
-        // We currently don't need or allow any initialization logic
-        kResultOk
-    }
-
-    unsafe fn terminate(&self) -> tresult {
-        kResultOk
-    }
-}
-
-impl<P: Vst3Plugin> IComponent for Wrapper<P> {
-    unsafe fn get_controller_class_id(&self, _tuid: *mut vst3_sys::IID) -> tresult {
-        // We won't separate the edit controller to keep the implementation a bit smaller
-        kNoInterface
-    }
-
-    unsafe fn set_io_mode(&self, _mode: vst3_sys::vst::IoMode) -> tresult {
-        // Not quite sure what the point of this is when the processing setup also receives similar
-        // information
-        kResultOk
-    }
-
-    unsafe fn get_bus_count(
-        &self,
-        type_: vst3_sys::vst::MediaType,
-        dir: vst3_sys::vst::BusDirection,
-    ) -> i32 {
-        let current_audio_io_layout = self.inner.current_audio_io_layout.load();
-
-        // A plugin has a main input and output bus if the default number of channels is non-zero,
-        // and a plugin can also have auxiliary input and output busses
-        match type_ {
-            x if x == vst3_sys::vst::MediaTypes::kAudio as i32
-                && dir == vst3_sys::vst::BusDirections::kInput as i32 =>
-            {
-                let main_busses = if current_audio_io_layout.main_input_channels.is_some() {
-                    1
-                } else {
-                    0
-                };
-                let aux_busses = current_audio_io_layout.aux_input_ports.len() as i32;
-
-                main_busses + aux_busses
-            }
-            x if x == vst3_sys::vst::MediaTypes::kAudio as i32
-                && dir == vst3_sys::vst::BusDirections::kOutput as i32 =>
-            {
-                let main_busses = if current_audio_io_layout.main_output_channels.is_some() {
-                    1
-                } else {
-                    0
-                };
-                let aux_busses = current_audio_io_layout.aux_output_ports.len() as i32;
-
-                main_busses + aux_busses
-            }
-            x if x == vst3_sys::vst::MediaTypes::kEvent as i32
-                && dir == vst3_sys::vst::BusDirections::kInput as i32
-                && P::MIDI_INPUT >= MidiConfig::Basic =>
-            {
-                1
-            }
-            x if x == vst3_sys::vst::MediaTypes::kEvent as i32
-                && dir == vst3_sys::vst::BusDirections::kOutput as i32
-                && P::MIDI_OUTPUT >= MidiConfig::Basic =>
-            {
-                1
-            }
-            _ => 0,
-        }
-    }
-
-    unsafe fn get_bus_info(
-        &self,
-        type_: vst3_sys::vst::MediaType,
-        dir: vst3_sys::vst::BusDirection,
-        index: i32,
-        info: *mut vst3_sys::vst::BusInfo,
-    ) -> tresult {
-        check_null_ptr!(info);
-
-        let current_audio_io_layout = self.inner.current_audio_io_layout.load();
-
-        match (type_, dir, index) {
-            (t, d, _)
-                if t == vst3_sys::vst::MediaTypes::kAudio as i32
-                    && d == vst3_sys::vst::BusDirections::kInput as i32 =>
-            {
-                *info = mem::zeroed();
-
-                let info = &mut *info;
-                info.media_type = vst3_sys::vst::MediaTypes::kAudio as i32;
-                info.direction = dir;
-                info.flags = vst3_sys::vst::BusFlags::kDefaultActive as u32;
-
-                let has_main_input = current_audio_io_layout.main_input_channels.is_some();
-                let aux_input_start_idx = if has_main_input { 1 } else { 0 };
-                let aux_input_idx = (index - aux_input_start_idx).max(0) as usize;
-                if index == 0 && has_main_input {
-                    info.bus_type = vst3_sys::vst::BusTypes::kMain as i32;
-                    info.channel_count =
-                        current_audio_io_layout.main_input_channels.unwrap().get() as i32;
-                    u16strlcpy(&mut info.name, &current_audio_io_layout.main_input_name());
-
-                    kResultOk
-                } else if aux_input_idx < current_audio_io_layout.aux_input_ports.len() {
-                    info.bus_type = vst3_sys::vst::BusTypes::kAux as i32;
-                    info.channel_count =
-                        current_audio_io_layout.aux_input_ports[aux_input_idx].get() as i32;
-                    u16strlcpy(
-                        &mut info.name,
-                        &current_audio_io_layout
-                            .aux_input_name(aux_input_idx)
-                            .expect("Out of bounds auxiliary input port"),
-                    );
-
-                    kResultOk
-                } else {
-                    kInvalidArgument
-                }
-            }
-            (t, d, _)
-                if t == vst3_sys::vst::MediaTypes::kAudio as i32
-                    && d == vst3_sys::vst::BusDirections::kOutput as i32 =>
-            {
-                *info = mem::zeroed();
-
-                let info = &mut *info;
-                info.media_type = vst3_sys::vst::MediaTypes::kAudio as i32;
-                info.direction = dir;
-                info.flags = vst3_sys::vst::BusFlags::kDefaultActive as u32;
-
-                let has_main_output = current_audio_io_layout.main_output_channels.is_some();
-                let aux_output_start_idx = if has_main_output { 1 } else { 0 };
-                let aux_output_idx = (index - aux_output_start_idx).max(0) as usize;
-                if index == 0 && has_main_output {
-                    info.bus_type = vst3_sys::vst::BusTypes::kMain as i32;
-                    // NOTE: See above, this becomes a 0 channel output if the plugin doesn't have a
-                    //       main output
-                    info.channel_count = current_audio_io_layout
-                        .main_output_channels
-                        .map(NonZeroU32::get)
-                        .unwrap_or_default() as i32;
-                    u16strlcpy(&mut info.name, &current_audio_io_layout.main_output_name());
-
-                    kResultOk
-                } else if aux_output_idx < current_audio_io_layout.aux_output_ports.len() {
-                    info.bus_type = if P::VST3_AUX_OUTPUTS_AS_MAIN {
-                        vst3_sys::vst::BusTypes::kMain as i32
-                    } else {
-                        vst3_sys::vst::BusTypes::kAux as i32
-                    };
-                    info.channel_count =
-                        current_audio_io_layout.aux_output_ports[aux_output_idx].get() as i32;
-                    u16strlcpy(
-                        &mut info.name,
-                        &current_audio_io_layout
-                            .aux_output_name(aux_output_idx)
-                            .expect("Out of bounds auxiliary output port"),
-                    );
-
-                    kResultOk
-                } else {
-                    kInvalidArgument
-                }
-            }
-            (t, d, 0)
-                if t == vst3_sys::vst::MediaTypes::kEvent as i32
-                    && d == vst3_sys::vst::BusDirections::kInput as i32
-                    && P::MIDI_INPUT >= MidiConfig::Basic =>
-            {
-                *info = mem::zeroed();
-
-                let info = &mut *info;
-                info.media_type = vst3_sys::vst::MediaTypes::kEvent as i32;
-                info.direction = vst3_sys::vst::BusDirections::kInput as i32;
-                info.channel_count = 16;
-                u16strlcpy(&mut info.name, "Note Input");
-                info.bus_type = vst3_sys::vst::BusTypes::kMain as i32;
-                info.flags = vst3_sys::vst::BusFlags::kDefaultActive as u32;
-                kResultOk
-            }
-            (t, d, 0)
-                if t == vst3_sys::vst::MediaTypes::kEvent as i32
-                    && d == vst3_sys::vst::BusDirections::kOutput as i32
-                    && P::MIDI_OUTPUT >= MidiConfig::Basic =>
-            {
-                *info = mem::zeroed();
-
-                let info = &mut *info;
-                info.media_type = vst3_sys::vst::MediaTypes::kEvent as i32;
-                info.direction = vst3_sys::vst::BusDirections::kOutput as i32;
-                info.channel_count = 16;
-                u16strlcpy(&mut info.name, "Note Output");
-                info.bus_type = vst3_sys::vst::BusTypes::kMain as i32;
-                info.flags = vst3_sys::vst::BusFlags::kDefaultActive as u32;
-                kResultOk
-            }
-            _ => kInvalidArgument,
-        }
-    }
-
-    unsafe fn get_routing_info(
-        &self,
-        in_info: *mut vst3_sys::vst::RoutingInfo,
-        out_info: *mut vst3_sys::vst::RoutingInfo,
-    ) -> tresult {
-        check_null_ptr!(in_info, out_info);
-
-        let current_audio_io_layout = self.inner.current_audio_io_layout.load();
-
-        *out_info = mem::zeroed();
-
-        let in_info = &*in_info;
-        let out_info = &mut *out_info;
-        match (in_info.media_type, in_info.bus_index) {
-            (t, 0)
-                if t == vst3_sys::vst::MediaTypes::kAudio as i32
-                    // We only have an IO pair when the plugin has both a main input and a main output
-                    && current_audio_io_layout.main_input_channels.is_some()
-                    && current_audio_io_layout.main_output_channels.is_some() =>
-            {
-                out_info.media_type = vst3_sys::vst::MediaTypes::kAudio as i32;
-                out_info.bus_index = in_info.bus_index;
-                out_info.channel = in_info.channel;
-
-                kResultOk
-            }
-            (t, 0)
-                if t == vst3_sys::vst::MediaTypes::kEvent as i32
-                    && P::MIDI_INPUT >= MidiConfig::Basic
-                    && P::MIDI_OUTPUT >= MidiConfig::Basic =>
-            {
-                out_info.media_type = vst3_sys::vst::MediaTypes::kEvent as i32;
-                out_info.bus_index = in_info.bus_index;
-                out_info.channel = in_info.channel;
-
-                kResultOk
-            }
-            _ => kResultFalse,
-        }
-    }
-
-    unsafe fn activate_bus(
-        &self,
-        type_: vst3_sys::vst::MediaType,
-        dir: vst3_sys::vst::BusDirection,
-        index: i32,
-        _state: vst3_sys::base::TBool,
-    ) -> tresult {
-        let current_audio_io_layout = self.inner.current_audio_io_layout.load();
-
-        // We don't support this, but the validator will get very angry with us if we let it know
-        // that
-        match (type_, dir, index) {
-            (t, d, _)
-                if t == vst3_sys::vst::MediaTypes::kAudio as i32
-                    && d == vst3_sys::vst::BusDirections::kInput as i32 =>
-            {
-                let main_busses = if current_audio_io_layout.main_input_channels.is_some() {
-                    1
-                } else {
-                    0
-                };
-                let aux_busses = current_audio_io_layout.aux_input_ports.len() as i32;
-
-                if (0..main_busses + aux_busses).contains(&index) {
-                    kResultOk
-                } else {
-                    kInvalidArgument
-                }
-            }
-            (t, d, _)
-                if t == vst3_sys::vst::MediaTypes::kAudio as i32
-                    && d == vst3_sys::vst::BusDirections::kOutput as i32 =>
-            {
-                let main_busses = if current_audio_io_layout.main_output_channels.is_some() {
-                    1
-                } else {
-                    0
-                };
-                let aux_busses = current_audio_io_layout.aux_output_ports.len() as i32;
-
-                if (0..main_busses + aux_busses).contains(&index) {
-                    kResultOk
-                } else {
-                    kInvalidArgument
-                }
-            }
-            (t, d, 0)
-                if t == vst3_sys::vst::MediaTypes::kEvent as i32
-                    && d == vst3_sys::vst::BusDirections::kInput as i32
-                    && P::MIDI_INPUT >= MidiConfig::Basic =>
-            {
-                kResultOk
-            }
-            (t, d, 0)
-                if t == vst3_sys::vst::MediaTypes::kEvent as i32
-                    && d == vst3_sys::vst::BusDirections::kOutput as i32
-                    && P::MIDI_OUTPUT >= MidiConfig::Basic =>
-            {
-                kResultOk
-            }
-            _ => kInvalidArgument,
-        }
-    }
-
-    unsafe fn set_active(&self, state: TBool) -> tresult {
-        // We could call initialize in `IAudioProcessor::setup_processing()`, but REAPER will set
-        // the bus arrangements between that function and this function. So to be able to handle
-        // custom channel layout overrides we need to initialize here.
-        match (state != 0, self.inner.current_buffer_config.load()) {
-            (true, Some(buffer_config)) => {
-                // Before initializing the plugin, make sure all smoothers are set the the default values
-                for param in self.inner.param_by_hash.values() {
-                    param.update_smoother(buffer_config.sample_rate, true);
-                }
-
-                // NOTE: This needs to be dropped after the `plugin` lock to avoid deadlocks
-                let mut init_context = self.inner.make_init_context();
-                let audio_io_layout = self.inner.current_audio_io_layout.load();
-                let mut plugin = self.inner.plugin.lock();
-                if plugin.initialize(&audio_io_layout, &buffer_config, &mut init_context) {
-                    // NOTE: We don't call `Plugin::reset()` here. The call is done in `set_process()`
-                    //       instead. Otherwise we would call the function twice, and `set_process()` needs
-                    //       to be called after this function before the plugin may process audio again.
-
-                    // This preallocates enough space so we can transform all of the host's raw
-                    // channel pointers into a set of `Buffer` objects for the plugin's main and
-                    // auxiliary IO
-                    *self.inner.buffer_manager.borrow_mut() = BufferManager::for_audio_io_layout(
-                        buffer_config.max_buffer_size as usize,
-                        audio_io_layout,
-                    );
-
-                    kResultOk
-                } else {
-                    kResultFalse
-                }
-            }
-            (true, None) => kResultFalse,
-            (false, _) => {
-                self.inner.plugin.lock().deactivate();
-
-                kResultOk
-            }
-        }
-    }
-
-    unsafe fn set_state(&self, state: SharedVstPtr<dyn IBStream>) -> tresult {
-        check_null_ptr!(state);
-
-        let state = state.upgrade().unwrap();
-
-        // We need to know how large the state is before we can read it. The current position can be
-        // zero, but it can also be something else. Bitwig prepends the preset header in the stream,
-        // while some other hosts don't expose that to the plugin.
-        let mut current_pos = 0;
-        let mut eof_pos = 0;
-        if state.tell(&mut current_pos) != kResultOk
-            || state.seek(0, vst3_sys::base::kIBSeekEnd, &mut eof_pos) != kResultOk
-            || state.seek(
-                current_pos,
-                vst3_sys::base::kIBSeekSet,
-                std::ptr::null_mut(),
-            ) != kResultOk
-        {
-            nih_debug_assert_failure!("Could not get the stream length");
-            return kResultFalse;
-        }
-
-        let stream_byte_size = (eof_pos - current_pos) as i32;
-        let mut num_bytes_read = 0;
-        let mut read_buffer: Vec<u8> = Vec::with_capacity(stream_byte_size as usize);
-        state.read(
-            read_buffer.as_mut_ptr() as *mut c_void,
-            read_buffer.capacity() as i32,
-            &mut num_bytes_read,
-        );
-        read_buffer.set_len(num_bytes_read as usize);
-
-        // If the size is zero, some hosts will always return `kResultFalse` even if the read was
-        // 'successful', so we can't check the return value but we can check the number of bytes
-        // read.
-        if read_buffer.len() != stream_byte_size as usize {
-            nih_debug_assert_failure!("Unexpected stream length");
-            return kResultFalse;
-        }
-
-        match state::deserialize_json(&read_buffer) {
-            Some(mut state) => {
-                if self.inner.set_state_inner(&mut state) {
-                    nih_trace!("Loaded state ({} bytes)", read_buffer.len());
-                    kResultOk
-                } else {
-                    kResultFalse
-                }
-            }
-            None => kResultFalse,
-        }
-    }
-
-    unsafe fn get_state(&self, state: SharedVstPtr<dyn IBStream>) -> tresult {
-        check_null_ptr!(state);
-
-        let state = state.upgrade().unwrap();
-
-        let serialized = state::serialize_json::<P>(
-            self.inner.params.clone(),
-            state::make_params_iter(&self.inner.param_by_hash, &self.inner.param_id_to_hash),
-        );
-        match serialized {
-            Ok(serialized) => {
-                let mut num_bytes_written = 0;
-                let result = state.write(
-                    serialized.as_ptr() as *const c_void,
-                    serialized.len() as i32,
-                    &mut num_bytes_written,
-                );
-
-                nih_debug_assert_eq!(result, kResultOk);
-                nih_debug_assert_eq!(num_bytes_written as usize, serialized.len());
-
-                nih_trace!("Saved state ({} bytes)", serialized.len());
-
-                kResultOk
-            }
-            Err(err) => {
-                nih_debug_assert_failure!("Could not save state: {:#}", err);
-                kResultFalse
-            }
-        }
-    }
-}
-
-impl<P: Vst3Plugin> IEditController for Wrapper<P> {
-    unsafe fn set_component_state(&self, _state: SharedVstPtr<dyn IBStream>) -> tresult {
-        // We have a single file component, so we don't need to do anything here
-        kResultOk
-    }
-
-    unsafe fn set_state(&self, _state: SharedVstPtr<dyn IBStream>) -> tresult {
-        // We don't store any separate state here. The plugin's state will have been restored
-        // through the component. Calling that same function here will likely lead to duplicate
-        // state restores
-        kResultOk
-    }
-
-    unsafe fn get_state(&self, _state: SharedVstPtr<dyn IBStream>) -> tresult {
-        // Same for this function
-        kResultOk
-    }
-
-    unsafe fn get_parameter_count(&self) -> i32 {
-        // We need to add a whole bunch of parameters if the plugin accepts MIDI CCs
-        if P::MIDI_INPUT >= MidiConfig::MidiCCs {
-            self.inner.param_hashes.len() as i32 + VST3_MIDI_NUM_PARAMS as i32
-        } else {
-            self.inner.param_hashes.len() as i32
-        }
-    }
-
-    unsafe fn get_parameter_info(
-        &self,
-        param_index: i32,
-        info: *mut vst3_sys::vst::ParameterInfo,
-    ) -> tresult {
-        check_null_ptr!(info);
-
-        if param_index < 0 || param_index > self.get_parameter_count() {
-            return kInvalidArgument;
-        }
-
-        *info = std::mem::zeroed();
-        let info = &mut *info;
-
-        // If the parameter is a generated MIDI CC/channel pressure/pitch bend then it needs to be
-        // handled separately
-        let num_actual_params = self.inner.param_hashes.len() as i32;
-        if P::MIDI_INPUT >= MidiConfig::MidiCCs && param_index >= num_actual_params {
-            let midi_param_relative_idx = (param_index - num_actual_params) as u32;
-            // This goes up to 130 for the 128 CCs followed by channel pressure and pitch bend
-            let midi_cc = midi_param_relative_idx % VST3_MIDI_CCS;
-            let midi_channel = midi_param_relative_idx / VST3_MIDI_CCS;
-            let name = match midi_cc {
-                // kAfterTouch
-                128 => format!("MIDI Ch. {} Channel Pressure", midi_channel + 1),
-                // kPitchBend
-                129 => format!("MIDI Ch. {} Pitch Bend", midi_channel + 1),
-                n => format!("MIDI Ch. {} CC {}", midi_channel + 1, n),
-            };
-
-            info.id = VST3_MIDI_PARAMS_START + midi_param_relative_idx;
-            u16strlcpy(&mut info.title, &name);
-            u16strlcpy(&mut info.short_title, &name);
-            info.flags = ParameterFlags::kIsReadOnly as i32 | (1 << 4); // kIsHidden
-        } else {
-            let param_hash = &self.inner.param_hashes[param_index as usize];
-            let param_unit = &self
-                .inner
-                .param_units
-                .get_vst3_unit_id(*param_hash)
-                .expect("Inconsistent parameter data");
-            let param_ptr = &self.inner.param_by_hash[param_hash];
-            let default_value = param_ptr.default_normalized_value();
-            let flags = param_ptr.flags();
-            let automatable = !flags.contains(ParamFlags::NON_AUTOMATABLE);
-            let hidden = flags.contains(ParamFlags::HIDDEN);
-            let is_bypass = flags.contains(ParamFlags::BYPASS);
-
-            info.id = *param_hash;
-            u16strlcpy(&mut info.title, param_ptr.name());
-            u16strlcpy(&mut info.short_title, param_ptr.name());
-            u16strlcpy(&mut info.units, param_ptr.unit());
-            info.step_count = param_ptr.step_count().unwrap_or(0) as i32;
-            info.default_normalized_value = default_value as f64;
-            info.unit_id = *param_unit;
-            info.flags = 0;
-            if automatable && !hidden {
-                info.flags |= ParameterFlags::kCanAutomate as i32;
-            }
-            if hidden {
-                info.flags |= ParameterFlags::kIsReadOnly as i32 | (1 << 4); // kIsHidden
-            }
-            if is_bypass {
-                info.flags |= ParameterFlags::kIsBypass as i32;
-            }
-        }
-
-        kResultOk
-    }
-
-    unsafe fn get_param_string_by_value(
-        &self,
-        id: u32,
-        value_normalized: f64,
-        string: *mut TChar,
-    ) -> tresult {
-        check_null_ptr!(string);
-
-        let dest = &mut *(string as *mut [TChar; 128]);
-
-        // TODO: We don't implement these methods at all for our generated MIDI CC parameters,
-        //       should be fine right? They should be hidden anyways.
-        match self.inner.param_by_hash.get(&id) {
-            Some(param_ptr) => {
-                u16strlcpy(
-                    dest,
-                    &param_ptr.normalized_value_to_string(value_normalized as f32, false),
-                );
-
-                kResultOk
-            }
-            _ => kInvalidArgument,
-        }
-    }
-
-    unsafe fn get_param_value_by_string(
-        &self,
-        id: u32,
-        string: *const TChar,
-        value_normalized: *mut f64,
-    ) -> tresult {
-        check_null_ptr!(string, value_normalized);
-
-        let string = match U16CStr::from_ptr_str(string as *const u16).to_string() {
-            Ok(s) => s,
-            Err(_) => return kInvalidArgument,
-        };
-
-        match self.inner.param_by_hash.get(&id) {
-            Some(param_ptr) => {
-                let value = match param_ptr.string_to_normalized_value(&string) {
-                    Some(v) => v as f64,
-                    None => return kResultFalse,
-                };
-                *value_normalized = value;
-
-                kResultOk
-            }
-            _ => kInvalidArgument,
-        }
-    }
-
-    unsafe fn normalized_param_to_plain(&self, id: u32, value_normalized: f64) -> f64 {
-        match self.inner.param_by_hash.get(&id) {
-            Some(param_ptr) => param_ptr.preview_plain(value_normalized as f32) as f64,
-            _ => value_normalized,
-        }
-    }
-
-    unsafe fn plain_param_to_normalized(&self, id: u32, plain_value: f64) -> f64 {
-        match self.inner.param_by_hash.get(&id) {
-            Some(param_ptr) => param_ptr.preview_normalized(plain_value as f32) as f64,
-            _ => plain_value,
-        }
-    }
-
-    unsafe fn get_param_normalized(&self, id: u32) -> f64 {
-        match self.inner.param_by_hash.get(&id) {
-            Some(param_ptr) => param_ptr.modulated_normalized_value() as f64,
-            _ => 0.5,
-        }
-    }
-
-    unsafe fn set_param_normalized(&self, id: u32, value: f64) -> tresult {
-        // If the plugin is currently processing audio, then this parameter change will also be sent
-        // to the process function
-        if self.inner.is_processing.load(Ordering::SeqCst) {
-            return kResultOk;
-        }
-
-        let sample_rate = self
-            .inner
-            .current_buffer_config
-            .load()
-            .map(|c| c.sample_rate);
-        self.inner
-            .set_normalized_value_by_hash(id, value as f32, sample_rate)
-    }
-
-    unsafe fn set_component_handler(
-        &self,
-        handler: SharedVstPtr<dyn vst3_sys::vst::IComponentHandler>,
-    ) -> tresult {
-        *self.inner.component_handler.borrow_mut() = handler.upgrade().map(VstPtr::from);
-
-        kResultOk
-    }
-
-    unsafe fn create_view(&self, _name: vst3_sys::base::FIDString) -> *mut c_void {
-        // Without specialization this is the least redundant way to check if the plugin has an
-        // editor. The default implementation returns a None here.
-        match self.inner.editor.borrow().as_ref() {
-            Some(editor) => Box::into_raw(WrapperView::new(self.inner.clone(), editor.clone()))
-                as *mut vst3_sys::c_void,
-            None => std::ptr::null_mut(),
-        }
-    }
-}
-
-impl<P: Vst3Plugin> IAudioProcessor for Wrapper<P> {
-    unsafe fn set_bus_arrangements(
-        &self,
-        inputs: *mut vst3_sys::vst::SpeakerArrangement,
-        num_ins: i32,
-        outputs: *mut vst3_sys::vst::SpeakerArrangement,
-        num_outs: i32,
-    ) -> tresult {
-        check_null_ptr!(inputs, outputs);
-
-        // Why are these signed integers again?
-        if num_ins < 0 || num_outs < 0 {
-            return kInvalidArgument;
-        }
-
-        // NIH-plug no longer supports flexible IO layouts. Instead we'll try to find an audio IO
-        // layout that matches the host's requested layout.
-        let matching_layout = P::AUDIO_IO_LAYOUTS
-            .iter()
-            .find(|layout| {
-                // If the number of ports/busses doesn't match then we can immediately discard the
-                // layout. VST3 doesn't allow for optional switchable ports like CLAP does. Only the
-                // channel counts can change.
-                let num_layout_ins = if layout.main_input_channels.is_some() {
-                    1
-                } else {
-                    0
-                } + layout.aux_input_ports.len();
-                let num_layout_outs = if layout.main_output_channels.is_some() {
-                    1
-                } else {
-                    0
-                } + layout.aux_output_ports.len();
-                if num_ins as usize != num_layout_ins || num_outs as usize != num_layout_outs {
-                    return false;
-                }
-
-                // NOTE: We completely ignore the speaker arrangements and only look at the channel
-                //       counts here. This may cause issues at some point, but it works for now.
-                let has_main_input = layout.main_input_channels.is_some();
-                let aux_input_start_idx = if has_main_input { 0 } else { 1 };
-                if has_main_input
-                    && (*inputs).count_ones() != layout.main_input_channels.unwrap().get()
-                {
-                    return false;
-                }
-                for (aux_input_idx, channel_count) in layout.aux_input_ports.iter().enumerate() {
-                    if (*inputs.add(aux_input_idx + aux_input_start_idx)).count_ones()
-                        != channel_count.get()
-                    {
-                        return false;
-                    }
-                }
-
-                let has_main_output = layout.main_output_channels.is_some();
-                let aux_output_start_idx = if has_main_output { 0 } else { 1 };
-                if (*outputs).count_ones()
-                    != layout
-                        .main_output_channels
-                        .map(NonZeroU32::get)
-                        .unwrap_or_default()
-                {
-                    return false;
-                }
-                for (aux_output_idx, channel_count) in layout.aux_output_ports.iter().enumerate() {
-                    if (*outputs.add(aux_output_idx + aux_output_start_idx)).count_ones()
-                        != channel_count.get()
-                    {
-                        return false;
-                    }
-                }
-
-                true
-            })
-            .copied();
-
-        match matching_layout {
-            Some(layout) => {
-                // This layout is used from hereon onwards, at least until this function is called
-                // again
-                self.inner.current_audio_io_layout.store(layout);
-
-                kResultOk
-            }
-            None => kResultFalse,
-        }
-    }
-
-    unsafe fn get_bus_arrangement(
-        &self,
-        dir: vst3_sys::vst::BusDirection,
-        index: i32,
-        arr: *mut vst3_sys::vst::SpeakerArrangement,
-    ) -> tresult {
-        check_null_ptr!(arr);
-
-        let channel_count_to_map = |count| match count {
-            0 => vst3_sys::vst::kEmpty,
-            1 => vst3_sys::vst::kMono,
-            2 => vst3_sys::vst::kStereo,
-            5 => vst3_sys::vst::k50,
-            6 => vst3_sys::vst::k51,
-            7 => vst3_sys::vst::k70Cine,
-            8 => vst3_sys::vst::k71Cine,
-            n => {
-                nih_debug_assert_failure!(
-                    "No defined layout for {} channels, making something up on the spot...",
-                    n
-                );
-                (1 << n) - 1
-            }
-        };
-
-        let current_audio_io_layout = self.inner.current_audio_io_layout.load();
-        let num_channels = if dir == vst3_sys::vst::BusDirections::kInput as i32 {
-            let has_main_input = current_audio_io_layout.main_input_channels.is_some();
-            let aux_input_start_idx = if has_main_input { 1 } else { 0 };
-            let aux_input_idx = (index - aux_input_start_idx).max(0) as usize;
-            if index == 0 && has_main_input {
-                current_audio_io_layout.main_input_channels.unwrap().get()
-            } else if aux_input_idx < current_audio_io_layout.aux_input_ports.len() {
-                current_audio_io_layout.aux_input_ports[aux_input_idx].get()
-            } else {
-                return kInvalidArgument;
-            }
-        } else if dir == vst3_sys::vst::BusDirections::kOutput as i32 {
-            let has_main_output = current_audio_io_layout.main_output_channels.is_some();
-            let aux_output_start_idx = if has_main_output { 1 } else { 0 };
-            let aux_output_idx = (index - aux_output_start_idx).max(0) as usize;
-            if index == 0 && has_main_output {
-                current_audio_io_layout.main_output_channels.unwrap().get()
-            } else if aux_output_idx < current_audio_io_layout.aux_output_ports.len() {
-                current_audio_io_layout.aux_output_ports[aux_output_idx].get()
-            } else {
-                return kInvalidArgument;
-            }
-        } else {
-            return kInvalidArgument;
-        };
-        let channel_map = channel_count_to_map(num_channels);
-
-        nih_debug_assert_eq!(num_channels, channel_map.count_ones());
-        *arr = channel_map;
-
-        kResultOk
-    }
-
-    unsafe fn can_process_sample_size(&self, symbolic_sample_size: i32) -> tresult {
-        if symbolic_sample_size == vst3_sys::vst::SymbolicSampleSizes::kSample32 as i32 {
-            kResultOk
-        } else {
-            kResultFalse
-        }
-    }
-
-    unsafe fn get_latency_samples(&self) -> u32 {
-        self.inner.current_latency.load(Ordering::SeqCst)
-    }
-
-    unsafe fn setup_processing(&self, setup: *const vst3_sys::vst::ProcessSetup) -> tresult {
-        check_null_ptr!(setup);
-
-        // There's no special handling for offline processing at the moment
-        let setup = &*setup;
-        nih_debug_assert_eq!(
-            setup.symbolic_sample_size,
-            vst3_sys::vst::SymbolicSampleSizes::kSample32 as i32
-        );
-
-        // This is needed when activating the plugin and when restoring state
-        self.inner.current_buffer_config.store(Some(BufferConfig {
-            sample_rate: setup.sample_rate as f32,
-            min_buffer_size: None,
-            max_buffer_size: setup.max_samples_per_block as u32,
-            process_mode: self.inner.current_process_mode.load(),
-        }));
-
-        let mode = match setup.process_mode {
-            n if n == ProcessModes::kRealtime as i32 => ProcessMode::Realtime,
-            n if n == ProcessModes::kPrefetch as i32 => ProcessMode::Buffered,
-            n if n == ProcessModes::kOffline as i32 => ProcessMode::Offline,
-            n => {
-                nih_debug_assert_failure!("Unknown rendering mode '{}', defaulting to realtime", n);
-                ProcessMode::Realtime
-            }
-        };
-        self.inner.current_process_mode.store(mode);
-
-        // Initializing the plugin happens in `IAudioProcessor::set_active()` because the host may
-        // still change the channel layouts at this point
-
-        kResultOk
-    }
-
-    unsafe fn set_processing(&self, state: TBool) -> tresult {
-        let state = state != 0;
-
-        // Always reset the processing status when the plugin gets activated or deactivated
-        self.inner.last_process_status.store(ProcessStatus::Normal);
-        self.inner.is_processing.store(state, Ordering::SeqCst);
-
-        // This function is also used to reset buffers on the plugin, so we should do the same
-        // thing. We don't call `reset()` in `setup_processing()` for that same reason.
-        if state {
-            // HACK: See the comment in `IComponent::setActive()`. This is needed to work around
-            //       Ardour bugs.
-            let mut plugin = match self.inner.plugin.try_lock() {
-                Some(plugin) => plugin,
-                None => {
-                    nih_debug_assert_failure!(
-                        "The host tried to call IAudioProcessor::setProcessing(true) during a \
-                         reentrent call to IComponent::setActive(true), returning kResultOk. If \
-                         this is Ardour then it will still call \
-                         IAudioProcessor::setProcessing(true) later and everything will be fine. \
-                         Hopefully."
-                    );
-                    return kResultOk;
-                }
-            };
-
-            process_wrapper(|| plugin.reset());
-        }
-
-        // We don't have any special handling for suspending and resuming plugins, yet
-        kResultOk
-    }
 
     // Clippy doesn't understand our `event_start_idx`
     #[allow(clippy::mut_range_bound)]
-    unsafe fn process(&self, data: *mut vst3_sys::vst::ProcessData) -> tresult {
+    unsafe fn process_unguarded(&self, data: *mut vst3_sys::vst::ProcessData) -> tresult {
         check_null_ptr!(data);
 
         // Panic on allocations if the `assert_process_allocs` feature has been enabled, and make
@@ -1672,6 +798,957 @@ impl<P: Vst3Plugin> IAudioProcessor for Wrapper<P> {
 
             result
         })
+    }
+
+    unsafe fn set_state_unguarded(&self, state: SharedVstPtr<dyn IBStream>) -> tresult {
+        check_null_ptr!(state);
+
+        let state = state.upgrade().unwrap();
+
+        // We need to know how large the state is before we can read it. The current position can be
+        // zero, but it can also be something else. Bitwig prepends the preset header in the stream,
+        // while some other hosts don't expose that to the plugin.
+        let mut current_pos = 0;
+        let mut eof_pos = 0;
+        if state.tell(&mut current_pos) != kResultOk
+            || state.seek(0, vst3_sys::base::kIBSeekEnd, &mut eof_pos) != kResultOk
+            || state.seek(
+                current_pos,
+                vst3_sys::base::kIBSeekSet,
+                std::ptr::null_mut(),
+            ) != kResultOk
+        {
+            nih_debug_assert_failure!("Could not get the stream length");
+            return kResultFalse;
+        }
+
+        let stream_byte_size = (eof_pos - current_pos) as i32;
+        let mut num_bytes_read = 0;
+        let mut read_buffer: Vec<u8> = Vec::with_capacity(stream_byte_size as usize);
+        state.read(
+            read_buffer.as_mut_ptr() as *mut c_void,
+            read_buffer.capacity() as i32,
+            &mut num_bytes_read,
+        );
+        read_buffer.set_len(num_bytes_read as usize);
+
+        // If the size is zero, some hosts will always return `kResultFalse` even if the read was
+        // 'successful', so we can't check the return value but we can check the number of bytes
+        // read.
+        if read_buffer.len() != stream_byte_size as usize {
+            nih_debug_assert_failure!("Unexpected stream length");
+            return kResultFalse;
+        }
+
+        match state::deserialize_json(&read_buffer) {
+            Some(mut state) => {
+                if self.inner.set_state_inner(&mut state) {
+                    nih_trace!("Loaded state ({} bytes)", read_buffer.len());
+                    kResultOk
+                } else {
+                    kResultFalse
+                }
+            }
+            None => kResultFalse,
+        }
+    }
+
+    unsafe fn get_state_unguarded(&self, state: SharedVstPtr<dyn IBStream>) -> tresult {
+        check_null_ptr!(state);
+
+        let state = state.upgrade().unwrap();
+
+        let serialized = state::serialize_json::<P>(
+            self.inner.params.clone(),
+            state::make_params_iter(&self.inner.param_by_hash, &self.inner.param_id_to_hash),
+        );
+        match serialized {
+            Ok(serialized) => {
+                let mut num_bytes_written = 0;
+                let result = state.write(
+                    serialized.as_ptr() as *const c_void,
+                    serialized.len() as i32,
+                    &mut num_bytes_written,
+                );
+
+                nih_debug_assert_eq!(result, kResultOk);
+                nih_debug_assert_eq!(num_bytes_written as usize, serialized.len());
+
+                nih_trace!("Saved state ({} bytes)", serialized.len());
+
+                kResultOk
+            }
+            Err(err) => {
+                nih_debug_assert_failure!("Could not save state: {:#}", err);
+                kResultFalse
+            }
+        }
+    }
+}
+
+impl<P: Vst3Plugin> Drop for Wrapper<P> {
+    fn drop(&mut self) {
+        nih_debug_assert_eq!(Arc::strong_count(&self.inner), 1);
+    }
+}
+
+impl<P: Vst3Plugin> IPluginBase for Wrapper<P> {
+    unsafe fn initialize(&self, _context: *mut c_void) -> tresult {
+        // We currently don't need or allow any initialization logic
+        kResultOk
+    }
+
+    unsafe fn terminate(&self) -> tresult {
+        kResultOk
+    }
+}
+
+impl<P: Vst3Plugin> IComponent for Wrapper<P> {
+    unsafe fn get_controller_class_id(&self, _tuid: *mut vst3_sys::IID) -> tresult {
+        // We won't separate the edit controller to keep the implementation a bit smaller
+        kNoInterface
+    }
+
+    unsafe fn set_io_mode(&self, _mode: vst3_sys::vst::IoMode) -> tresult {
+        // Not quite sure what the point of this is when the processing setup also receives similar
+        // information
+        kResultOk
+    }
+
+    unsafe fn get_bus_count(
+        &self,
+        type_: vst3_sys::vst::MediaType,
+        dir: vst3_sys::vst::BusDirection,
+    ) -> i32 {
+        let current_audio_io_layout = self.inner.current_audio_io_layout.load();
+
+        // A plugin has a main input and output bus if the default number of channels is non-zero,
+        // and a plugin can also have auxiliary input and output busses
+        match type_ {
+            x if x == vst3_sys::vst::MediaTypes::kAudio as i32
+                && dir == vst3_sys::vst::BusDirections::kInput as i32 =>
+            {
+                let main_busses = if current_audio_io_layout.main_input_channels.is_some() {
+                    1
+                } else {
+                    0
+                };
+                let aux_busses = current_audio_io_layout.aux_input_ports.len() as i32;
+
+                main_busses + aux_busses
+            }
+            x if x == vst3_sys::vst::MediaTypes::kAudio as i32
+                && dir == vst3_sys::vst::BusDirections::kOutput as i32 =>
+            {
+                let main_busses = if current_audio_io_layout.main_output_channels.is_some() {
+                    1
+                } else {
+                    0
+                };
+                let aux_busses = current_audio_io_layout.aux_output_ports.len() as i32;
+
+                main_busses + aux_busses
+            }
+            x if x == vst3_sys::vst::MediaTypes::kEvent as i32
+                && dir == vst3_sys::vst::BusDirections::kInput as i32
+                && P::MIDI_INPUT >= MidiConfig::Basic =>
+            {
+                1
+            }
+            x if x == vst3_sys::vst::MediaTypes::kEvent as i32
+                && dir == vst3_sys::vst::BusDirections::kOutput as i32
+                && P::MIDI_OUTPUT >= MidiConfig::Basic =>
+            {
+                1
+            }
+            _ => 0,
+        }
+    }
+
+    unsafe fn get_bus_info(
+        &self,
+        type_: vst3_sys::vst::MediaType,
+        dir: vst3_sys::vst::BusDirection,
+        index: i32,
+        info: *mut vst3_sys::vst::BusInfo,
+    ) -> tresult {
+        check_null_ptr!(info);
+
+        let current_audio_io_layout = self.inner.current_audio_io_layout.load();
+
+        match (type_, dir, index) {
+            (t, d, _)
+                if t == vst3_sys::vst::MediaTypes::kAudio as i32
+                    && d == vst3_sys::vst::BusDirections::kInput as i32 =>
+            {
+                *info = mem::zeroed();
+
+                let info = &mut *info;
+                info.media_type = vst3_sys::vst::MediaTypes::kAudio as i32;
+                info.direction = dir;
+                info.flags = vst3_sys::vst::BusFlags::kDefaultActive as u32;
+
+                let has_main_input = current_audio_io_layout.main_input_channels.is_some();
+                let aux_input_start_idx = if has_main_input { 1 } else { 0 };
+                let aux_input_idx = (index - aux_input_start_idx).max(0) as usize;
+                if index == 0 && has_main_input {
+                    info.bus_type = vst3_sys::vst::BusTypes::kMain as i32;
+                    info.channel_count =
+                        current_audio_io_layout.main_input_channels.unwrap().get() as i32;
+                    u16strlcpy(&mut info.name, &current_audio_io_layout.main_input_name());
+
+                    kResultOk
+                } else if aux_input_idx < current_audio_io_layout.aux_input_ports.len() {
+                    info.bus_type = vst3_sys::vst::BusTypes::kAux as i32;
+                    info.channel_count =
+                        current_audio_io_layout.aux_input_ports[aux_input_idx].get() as i32;
+                    u16strlcpy(
+                        &mut info.name,
+                        &current_audio_io_layout
+                            .aux_input_name(aux_input_idx)
+                            .expect("Out of bounds auxiliary input port"),
+                    );
+
+                    kResultOk
+                } else {
+                    kInvalidArgument
+                }
+            }
+            (t, d, _)
+                if t == vst3_sys::vst::MediaTypes::kAudio as i32
+                    && d == vst3_sys::vst::BusDirections::kOutput as i32 =>
+            {
+                *info = mem::zeroed();
+
+                let info = &mut *info;
+                info.media_type = vst3_sys::vst::MediaTypes::kAudio as i32;
+                info.direction = dir;
+                info.flags = vst3_sys::vst::BusFlags::kDefaultActive as u32;
+
+                let has_main_output = current_audio_io_layout.main_output_channels.is_some();
+                let aux_output_start_idx = if has_main_output { 1 } else { 0 };
+                let aux_output_idx = (index - aux_output_start_idx).max(0) as usize;
+                if index == 0 && has_main_output {
+                    info.bus_type = vst3_sys::vst::BusTypes::kMain as i32;
+                    // NOTE: See above, this becomes a 0 channel output if the plugin doesn't have a
+                    //       main output
+                    info.channel_count = current_audio_io_layout
+                        .main_output_channels
+                        .map(NonZeroU32::get)
+                        .unwrap_or_default() as i32;
+                    u16strlcpy(&mut info.name, &current_audio_io_layout.main_output_name());
+
+                    kResultOk
+                } else if aux_output_idx < current_audio_io_layout.aux_output_ports.len() {
+                    info.bus_type = if P::VST3_AUX_OUTPUTS_AS_MAIN {
+                        vst3_sys::vst::BusTypes::kMain as i32
+                    } else {
+                        vst3_sys::vst::BusTypes::kAux as i32
+                    };
+                    info.channel_count =
+                        current_audio_io_layout.aux_output_ports[aux_output_idx].get() as i32;
+                    u16strlcpy(
+                        &mut info.name,
+                        &current_audio_io_layout
+                            .aux_output_name(aux_output_idx)
+                            .expect("Out of bounds auxiliary output port"),
+                    );
+
+                    kResultOk
+                } else {
+                    kInvalidArgument
+                }
+            }
+            (t, d, 0)
+                if t == vst3_sys::vst::MediaTypes::kEvent as i32
+                    && d == vst3_sys::vst::BusDirections::kInput as i32
+                    && P::MIDI_INPUT >= MidiConfig::Basic =>
+            {
+                *info = mem::zeroed();
+
+                let info = &mut *info;
+                info.media_type = vst3_sys::vst::MediaTypes::kEvent as i32;
+                info.direction = vst3_sys::vst::BusDirections::kInput as i32;
+                info.channel_count = 16;
+                u16strlcpy(&mut info.name, "Note Input");
+                info.bus_type = vst3_sys::vst::BusTypes::kMain as i32;
+                info.flags = vst3_sys::vst::BusFlags::kDefaultActive as u32;
+                kResultOk
+            }
+            (t, d, 0)
+                if t == vst3_sys::vst::MediaTypes::kEvent as i32
+                    && d == vst3_sys::vst::BusDirections::kOutput as i32
+                    && P::MIDI_OUTPUT >= MidiConfig::Basic =>
+            {
+                *info = mem::zeroed();
+
+                let info = &mut *info;
+                info.media_type = vst3_sys::vst::MediaTypes::kEvent as i32;
+                info.direction = vst3_sys::vst::BusDirections::kOutput as i32;
+                info.channel_count = 16;
+                u16strlcpy(&mut info.name, "Note Output");
+                info.bus_type = vst3_sys::vst::BusTypes::kMain as i32;
+                info.flags = vst3_sys::vst::BusFlags::kDefaultActive as u32;
+                kResultOk
+            }
+            _ => kInvalidArgument,
+        }
+    }
+
+    unsafe fn get_routing_info(
+        &self,
+        in_info: *mut vst3_sys::vst::RoutingInfo,
+        out_info: *mut vst3_sys::vst::RoutingInfo,
+    ) -> tresult {
+        check_null_ptr!(in_info, out_info);
+
+        let current_audio_io_layout = self.inner.current_audio_io_layout.load();
+
+        *out_info = mem::zeroed();
+
+        let in_info = &*in_info;
+        let out_info = &mut *out_info;
+        match (in_info.media_type, in_info.bus_index) {
+            (t, 0)
+                if t == vst3_sys::vst::MediaTypes::kAudio as i32
+                    // We only have an IO pair when the plugin has both a main input and a main output
+                    && current_audio_io_layout.main_input_channels.is_some()
+                    && current_audio_io_layout.main_output_channels.is_some() =>
+            {
+                out_info.media_type = vst3_sys::vst::MediaTypes::kAudio as i32;
+                out_info.bus_index = in_info.bus_index;
+                out_info.channel = in_info.channel;
+
+                kResultOk
+            }
+            (t, 0)
+                if t == vst3_sys::vst::MediaTypes::kEvent as i32
+                    && P::MIDI_INPUT >= MidiConfig::Basic
+                    && P::MIDI_OUTPUT >= MidiConfig::Basic =>
+            {
+                out_info.media_type = vst3_sys::vst::MediaTypes::kEvent as i32;
+                out_info.bus_index = in_info.bus_index;
+                out_info.channel = in_info.channel;
+
+                kResultOk
+            }
+            _ => kResultFalse,
+        }
+    }
+
+    unsafe fn activate_bus(
+        &self,
+        type_: vst3_sys::vst::MediaType,
+        dir: vst3_sys::vst::BusDirection,
+        index: i32,
+        _state: vst3_sys::base::TBool,
+    ) -> tresult {
+        let current_audio_io_layout = self.inner.current_audio_io_layout.load();
+
+        // We don't support this, but the validator will get very angry with us if we let it know
+        // that
+        match (type_, dir, index) {
+            (t, d, _)
+                if t == vst3_sys::vst::MediaTypes::kAudio as i32
+                    && d == vst3_sys::vst::BusDirections::kInput as i32 =>
+            {
+                let main_busses = if current_audio_io_layout.main_input_channels.is_some() {
+                    1
+                } else {
+                    0
+                };
+                let aux_busses = current_audio_io_layout.aux_input_ports.len() as i32;
+
+                if (0..main_busses + aux_busses).contains(&index) {
+                    kResultOk
+                } else {
+                    kInvalidArgument
+                }
+            }
+            (t, d, _)
+                if t == vst3_sys::vst::MediaTypes::kAudio as i32
+                    && d == vst3_sys::vst::BusDirections::kOutput as i32 =>
+            {
+                let main_busses = if current_audio_io_layout.main_output_channels.is_some() {
+                    1
+                } else {
+                    0
+                };
+                let aux_busses = current_audio_io_layout.aux_output_ports.len() as i32;
+
+                if (0..main_busses + aux_busses).contains(&index) {
+                    kResultOk
+                } else {
+                    kInvalidArgument
+                }
+            }
+            (t, d, 0)
+                if t == vst3_sys::vst::MediaTypes::kEvent as i32
+                    && d == vst3_sys::vst::BusDirections::kInput as i32
+                    && P::MIDI_INPUT >= MidiConfig::Basic =>
+            {
+                kResultOk
+            }
+            (t, d, 0)
+                if t == vst3_sys::vst::MediaTypes::kEvent as i32
+                    && d == vst3_sys::vst::BusDirections::kOutput as i32
+                    && P::MIDI_OUTPUT >= MidiConfig::Basic =>
+            {
+                kResultOk
+            }
+            _ => kInvalidArgument,
+        }
+    }
+
+    unsafe fn set_active(&self, state: TBool) -> tresult {
+        // We could call initialize in `IAudioProcessor::setup_processing()`, but REAPER will set
+        // the bus arrangements between that function and this function. So to be able to handle
+        // custom channel layout overrides we need to initialize here.
+        match (state != 0, self.inner.current_buffer_config.load()) {
+            (true, Some(buffer_config)) => {
+                // Before initializing the plugin, make sure all smoothers are set the the default values
+                for param in self.inner.param_by_hash.values() {
+                    param.update_smoother(buffer_config.sample_rate, true);
+                }
+
+                // NOTE: This needs to be dropped after the `plugin` lock to avoid deadlocks
+                let mut init_context = self.inner.make_init_context();
+                let audio_io_layout = self.inner.current_audio_io_layout.load();
+                let mut plugin = self.inner.plugin.lock();
+                let initialized = catch_process_panic("IComponent::setActive", || {
+                    plugin.initialize(&audio_io_layout, &buffer_config, &mut init_context)
+                });
+                if initialized.is_none() {
+                    self.inner.panicked.store(true, Ordering::SeqCst);
+                }
+                if initialized == Some(true) {
+                    // NOTE: We don't call `Plugin::reset()` here. The call is done in `set_process()`
+                    //       instead. Otherwise we would call the function twice, and `set_process()` needs
+                    //       to be called after this function before the plugin may process audio again.
+
+                    // This preallocates enough space so we can transform all of the host's raw
+                    // channel pointers into a set of `Buffer` objects for the plugin's main and
+                    // auxiliary IO
+                    *self.inner.buffer_manager.borrow_mut() = BufferManager::for_audio_io_layout(
+                        buffer_config.max_buffer_size as usize,
+                        audio_io_layout,
+                    );
+
+                    kResultOk
+                } else {
+                    kResultFalse
+                }
+            }
+            (true, None) => kResultFalse,
+            (false, _) => {
+                self.inner.plugin.lock().deactivate();
+
+                kResultOk
+            }
+        }
+    }
+
+    unsafe fn set_state(&self, state: SharedVstPtr<dyn IBStream>) -> tresult {
+        if self.inner.panicked.load(Ordering::Relaxed) {
+            return kResultFalse;
+        }
+        catch_process_panic("IComponent::setState", || self.set_state_unguarded(state))
+            .unwrap_or_else(|| {
+                self.inner.panicked.store(true, Ordering::SeqCst);
+                kResultFalse
+            })
+    }
+
+    unsafe fn get_state(&self, state: SharedVstPtr<dyn IBStream>) -> tresult {
+        if self.inner.panicked.load(Ordering::Relaxed) {
+            return kResultFalse;
+        }
+        catch_process_panic("IComponent::getState", || self.get_state_unguarded(state))
+            .unwrap_or_else(|| {
+                self.inner.panicked.store(true, Ordering::SeqCst);
+                kResultFalse
+            })
+    }
+}
+
+impl<P: Vst3Plugin> IEditController for Wrapper<P> {
+    unsafe fn set_component_state(&self, _state: SharedVstPtr<dyn IBStream>) -> tresult {
+        // We have a single file component, so we don't need to do anything here
+        kResultOk
+    }
+
+    unsafe fn set_state(&self, _state: SharedVstPtr<dyn IBStream>) -> tresult {
+        // We don't store any separate state here. The plugin's state will have been restored
+        // through the component. Calling that same function here will likely lead to duplicate
+        // state restores
+        kResultOk
+    }
+
+    unsafe fn get_state(&self, _state: SharedVstPtr<dyn IBStream>) -> tresult {
+        // Same for this function
+        kResultOk
+    }
+
+    unsafe fn get_parameter_count(&self) -> i32 {
+        // We need to add a whole bunch of parameters if the plugin accepts MIDI CCs
+        if P::MIDI_INPUT >= MidiConfig::MidiCCs {
+            self.inner.param_hashes.len() as i32 + VST3_MIDI_NUM_PARAMS as i32
+        } else {
+            self.inner.param_hashes.len() as i32
+        }
+    }
+
+    unsafe fn get_parameter_info(
+        &self,
+        param_index: i32,
+        info: *mut vst3_sys::vst::ParameterInfo,
+    ) -> tresult {
+        check_null_ptr!(info);
+
+        if param_index < 0 || param_index > self.get_parameter_count() {
+            return kInvalidArgument;
+        }
+
+        *info = std::mem::zeroed();
+        let info = &mut *info;
+
+        // If the parameter is a generated MIDI CC/channel pressure/pitch bend then it needs to be
+        // handled separately
+        let num_actual_params = self.inner.param_hashes.len() as i32;
+        if P::MIDI_INPUT >= MidiConfig::MidiCCs && param_index >= num_actual_params {
+            let midi_param_relative_idx = (param_index - num_actual_params) as u32;
+            // This goes up to 130 for the 128 CCs followed by channel pressure and pitch bend
+            let midi_cc = midi_param_relative_idx % VST3_MIDI_CCS;
+            let midi_channel = midi_param_relative_idx / VST3_MIDI_CCS;
+            let name = match midi_cc {
+                // kAfterTouch
+                128 => format!("MIDI Ch. {} Channel Pressure", midi_channel + 1),
+                // kPitchBend
+                129 => format!("MIDI Ch. {} Pitch Bend", midi_channel + 1),
+                n => format!("MIDI Ch. {} CC {}", midi_channel + 1, n),
+            };
+
+            info.id = VST3_MIDI_PARAMS_START + midi_param_relative_idx;
+            u16strlcpy(&mut info.title, &name);
+            u16strlcpy(&mut info.short_title, &name);
+            info.flags = ParameterFlags::kIsReadOnly as i32 | (1 << 4); // kIsHidden
+        } else {
+            let param_hash = &self.inner.param_hashes[param_index as usize];
+            let param_unit = &self
+                .inner
+                .param_units
+                .get_vst3_unit_id(*param_hash)
+                .expect("Inconsistent parameter data");
+            let param_ptr = &self.inner.param_by_hash[param_hash];
+            let default_value = param_ptr.default_normalized_value();
+            let flags = param_ptr.flags();
+            let automatable = !flags.contains(ParamFlags::NON_AUTOMATABLE);
+            let hidden = flags.contains(ParamFlags::HIDDEN);
+            let is_bypass = flags.contains(ParamFlags::BYPASS);
+
+            info.id = *param_hash;
+            u16strlcpy(&mut info.title, param_ptr.name());
+            u16strlcpy(&mut info.short_title, param_ptr.name());
+            u16strlcpy(&mut info.units, param_ptr.unit());
+            info.step_count = param_ptr.step_count().unwrap_or(0) as i32;
+            info.default_normalized_value = default_value as f64;
+            info.unit_id = *param_unit;
+            info.flags = 0;
+            if automatable && !hidden {
+                info.flags |= ParameterFlags::kCanAutomate as i32;
+            }
+            if hidden {
+                info.flags |= ParameterFlags::kIsReadOnly as i32 | (1 << 4); // kIsHidden
+            }
+            if is_bypass {
+                info.flags |= ParameterFlags::kIsBypass as i32;
+            }
+        }
+
+        kResultOk
+    }
+
+    unsafe fn get_param_string_by_value(
+        &self,
+        id: u32,
+        value_normalized: f64,
+        string: *mut TChar,
+    ) -> tresult {
+        check_null_ptr!(string);
+
+        let dest = &mut *(string as *mut [TChar; 128]);
+
+        // TODO: We don't implement these methods at all for our generated MIDI CC parameters,
+        //       should be fine right? They should be hidden anyways.
+        match self.inner.param_by_hash.get(&id) {
+            Some(param_ptr) => {
+                u16strlcpy(
+                    dest,
+                    &param_ptr.normalized_value_to_string(value_normalized as f32, false),
+                );
+
+                kResultOk
+            }
+            _ => kInvalidArgument,
+        }
+    }
+
+    unsafe fn get_param_value_by_string(
+        &self,
+        id: u32,
+        string: *const TChar,
+        value_normalized: *mut f64,
+    ) -> tresult {
+        check_null_ptr!(string, value_normalized);
+
+        let string = match U16CStr::from_ptr_str(string as *const u16).to_string() {
+            Ok(s) => s,
+            Err(_) => return kInvalidArgument,
+        };
+
+        match self.inner.param_by_hash.get(&id) {
+            Some(param_ptr) => {
+                let value = match param_ptr.string_to_normalized_value(&string) {
+                    Some(v) => v as f64,
+                    None => return kResultFalse,
+                };
+                *value_normalized = value;
+
+                kResultOk
+            }
+            _ => kInvalidArgument,
+        }
+    }
+
+    unsafe fn normalized_param_to_plain(&self, id: u32, value_normalized: f64) -> f64 {
+        match self.inner.param_by_hash.get(&id) {
+            Some(param_ptr) => param_ptr.preview_plain(value_normalized as f32) as f64,
+            _ => value_normalized,
+        }
+    }
+
+    unsafe fn plain_param_to_normalized(&self, id: u32, plain_value: f64) -> f64 {
+        match self.inner.param_by_hash.get(&id) {
+            Some(param_ptr) => param_ptr.preview_normalized(plain_value as f32) as f64,
+            _ => plain_value,
+        }
+    }
+
+    unsafe fn get_param_normalized(&self, id: u32) -> f64 {
+        match self.inner.param_by_hash.get(&id) {
+            Some(param_ptr) => param_ptr.modulated_normalized_value() as f64,
+            _ => 0.5,
+        }
+    }
+
+    unsafe fn set_param_normalized(&self, id: u32, value: f64) -> tresult {
+        // If the plugin is currently processing audio, then this parameter change will also be sent
+        // to the process function
+        if self.inner.is_processing.load(Ordering::SeqCst) {
+            return kResultOk;
+        }
+
+        let sample_rate = self
+            .inner
+            .current_buffer_config
+            .load()
+            .map(|c| c.sample_rate);
+        self.inner
+            .set_normalized_value_by_hash(id, value as f32, sample_rate)
+    }
+
+    unsafe fn set_component_handler(
+        &self,
+        handler: SharedVstPtr<dyn vst3_sys::vst::IComponentHandler>,
+    ) -> tresult {
+        *self.inner.component_handler.borrow_mut() = handler.upgrade().map(VstPtr::from);
+
+        kResultOk
+    }
+
+    unsafe fn create_view(&self, _name: vst3_sys::base::FIDString) -> *mut c_void {
+        // Without specialization this is the least redundant way to check if the plugin has an
+        // editor. The default implementation returns a None here.
+        match self.inner.editor.borrow().as_ref() {
+            Some(editor) => Box::into_raw(WrapperView::new(self.inner.clone(), editor.clone()))
+                as *mut vst3_sys::c_void,
+            None => std::ptr::null_mut(),
+        }
+    }
+}
+
+impl<P: Vst3Plugin> IAudioProcessor for Wrapper<P> {
+    unsafe fn set_bus_arrangements(
+        &self,
+        inputs: *mut vst3_sys::vst::SpeakerArrangement,
+        num_ins: i32,
+        outputs: *mut vst3_sys::vst::SpeakerArrangement,
+        num_outs: i32,
+    ) -> tresult {
+        check_null_ptr!(inputs, outputs);
+
+        // Why are these signed integers again?
+        if num_ins < 0 || num_outs < 0 {
+            return kInvalidArgument;
+        }
+
+        // NIH-plug no longer supports flexible IO layouts. Instead we'll try to find an audio IO
+        // layout that matches the host's requested layout.
+        let matching_layout = P::AUDIO_IO_LAYOUTS
+            .iter()
+            .find(|layout| {
+                // If the number of ports/busses doesn't match then we can immediately discard the
+                // layout. VST3 doesn't allow for optional switchable ports like CLAP does. Only the
+                // channel counts can change.
+                let num_layout_ins = if layout.main_input_channels.is_some() {
+                    1
+                } else {
+                    0
+                } + layout.aux_input_ports.len();
+                let num_layout_outs = if layout.main_output_channels.is_some() {
+                    1
+                } else {
+                    0
+                } + layout.aux_output_ports.len();
+                if num_ins as usize != num_layout_ins || num_outs as usize != num_layout_outs {
+                    return false;
+                }
+
+                // NOTE: We completely ignore the speaker arrangements and only look at the channel
+                //       counts here. This may cause issues at some point, but it works for now.
+                let has_main_input = layout.main_input_channels.is_some();
+                let aux_input_start_idx = if has_main_input { 0 } else { 1 };
+                if has_main_input
+                    && (*inputs).count_ones() != layout.main_input_channels.unwrap().get()
+                {
+                    return false;
+                }
+                for (aux_input_idx, channel_count) in layout.aux_input_ports.iter().enumerate() {
+                    if (*inputs.add(aux_input_idx + aux_input_start_idx)).count_ones()
+                        != channel_count.get()
+                    {
+                        return false;
+                    }
+                }
+
+                let has_main_output = layout.main_output_channels.is_some();
+                let aux_output_start_idx = if has_main_output { 0 } else { 1 };
+                if (*outputs).count_ones()
+                    != layout
+                        .main_output_channels
+                        .map(NonZeroU32::get)
+                        .unwrap_or_default()
+                {
+                    return false;
+                }
+                for (aux_output_idx, channel_count) in layout.aux_output_ports.iter().enumerate() {
+                    if (*outputs.add(aux_output_idx + aux_output_start_idx)).count_ones()
+                        != channel_count.get()
+                    {
+                        return false;
+                    }
+                }
+
+                true
+            })
+            .copied();
+
+        match matching_layout {
+            Some(layout) => {
+                // This layout is used from hereon onwards, at least until this function is called
+                // again
+                self.inner.current_audio_io_layout.store(layout);
+
+                kResultOk
+            }
+            None => kResultFalse,
+        }
+    }
+
+    unsafe fn get_bus_arrangement(
+        &self,
+        dir: vst3_sys::vst::BusDirection,
+        index: i32,
+        arr: *mut vst3_sys::vst::SpeakerArrangement,
+    ) -> tresult {
+        check_null_ptr!(arr);
+
+        let channel_count_to_map = |count| match count {
+            0 => vst3_sys::vst::kEmpty,
+            1 => vst3_sys::vst::kMono,
+            2 => vst3_sys::vst::kStereo,
+            5 => vst3_sys::vst::k50,
+            6 => vst3_sys::vst::k51,
+            7 => vst3_sys::vst::k70Cine,
+            8 => vst3_sys::vst::k71Cine,
+            n => {
+                nih_debug_assert_failure!(
+                    "No defined layout for {} channels, making something up on the spot...",
+                    n
+                );
+                (1 << n) - 1
+            }
+        };
+
+        let current_audio_io_layout = self.inner.current_audio_io_layout.load();
+        let num_channels = if dir == vst3_sys::vst::BusDirections::kInput as i32 {
+            let has_main_input = current_audio_io_layout.main_input_channels.is_some();
+            let aux_input_start_idx = if has_main_input { 1 } else { 0 };
+            let aux_input_idx = (index - aux_input_start_idx).max(0) as usize;
+            if index == 0 && has_main_input {
+                current_audio_io_layout.main_input_channels.unwrap().get()
+            } else if aux_input_idx < current_audio_io_layout.aux_input_ports.len() {
+                current_audio_io_layout.aux_input_ports[aux_input_idx].get()
+            } else {
+                return kInvalidArgument;
+            }
+        } else if dir == vst3_sys::vst::BusDirections::kOutput as i32 {
+            let has_main_output = current_audio_io_layout.main_output_channels.is_some();
+            let aux_output_start_idx = if has_main_output { 1 } else { 0 };
+            let aux_output_idx = (index - aux_output_start_idx).max(0) as usize;
+            if index == 0 && has_main_output {
+                current_audio_io_layout.main_output_channels.unwrap().get()
+            } else if aux_output_idx < current_audio_io_layout.aux_output_ports.len() {
+                current_audio_io_layout.aux_output_ports[aux_output_idx].get()
+            } else {
+                return kInvalidArgument;
+            }
+        } else {
+            return kInvalidArgument;
+        };
+        let channel_map = channel_count_to_map(num_channels);
+
+        nih_debug_assert_eq!(num_channels, channel_map.count_ones());
+        *arr = channel_map;
+
+        kResultOk
+    }
+
+    unsafe fn can_process_sample_size(&self, symbolic_sample_size: i32) -> tresult {
+        if symbolic_sample_size == vst3_sys::vst::SymbolicSampleSizes::kSample32 as i32 {
+            kResultOk
+        } else {
+            kResultFalse
+        }
+    }
+
+    unsafe fn get_latency_samples(&self) -> u32 {
+        self.inner.current_latency.load(Ordering::SeqCst)
+    }
+
+    unsafe fn setup_processing(&self, setup: *const vst3_sys::vst::ProcessSetup) -> tresult {
+        check_null_ptr!(setup);
+
+        // There's no special handling for offline processing at the moment
+        let setup = &*setup;
+        nih_debug_assert_eq!(
+            setup.symbolic_sample_size,
+            vst3_sys::vst::SymbolicSampleSizes::kSample32 as i32
+        );
+
+        // This is needed when activating the plugin and when restoring state
+        self.inner.current_buffer_config.store(Some(BufferConfig {
+            sample_rate: setup.sample_rate as f32,
+            min_buffer_size: None,
+            max_buffer_size: setup.max_samples_per_block as u32,
+            process_mode: self.inner.current_process_mode.load(),
+        }));
+
+        let mode = match setup.process_mode {
+            n if n == ProcessModes::kRealtime as i32 => ProcessMode::Realtime,
+            n if n == ProcessModes::kPrefetch as i32 => ProcessMode::Buffered,
+            n if n == ProcessModes::kOffline as i32 => ProcessMode::Offline,
+            n => {
+                nih_debug_assert_failure!("Unknown rendering mode '{}', defaulting to realtime", n);
+                ProcessMode::Realtime
+            }
+        };
+        self.inner.current_process_mode.store(mode);
+
+        // Initializing the plugin happens in `IAudioProcessor::set_active()` because the host may
+        // still change the channel layouts at this point
+
+        kResultOk
+    }
+
+    unsafe fn set_processing(&self, state: TBool) -> tresult {
+        let state = state != 0;
+
+        // Always reset the processing status when the plugin gets activated or deactivated
+        self.inner.last_process_status.store(ProcessStatus::Normal);
+        self.inner.is_processing.store(state, Ordering::SeqCst);
+
+        // This function is also used to reset buffers on the plugin, so we should do the same
+        // thing. We don't call `reset()` in `setup_processing()` for that same reason.
+        if state {
+            // HACK: See the comment in `IComponent::setActive()`. This is needed to work around
+            //       Ardour bugs.
+            let mut plugin = match self.inner.plugin.try_lock() {
+                Some(plugin) => plugin,
+                None => {
+                    nih_debug_assert_failure!(
+                        "The host tried to call IAudioProcessor::setProcessing(true) during a \
+                         reentrent call to IComponent::setActive(true), returning kResultOk. If \
+                         this is Ardour then it will still call \
+                         IAudioProcessor::setProcessing(true) later and everything will be fine. \
+                         Hopefully."
+                    );
+                    return kResultOk;
+                }
+            };
+
+            if catch_process_panic("IAudioProcessor::setProcessing", || {
+                process_wrapper(|| plugin.reset())
+            })
+            .is_none()
+            {
+                self.inner.panicked.store(true, Ordering::SeqCst);
+            }
+        }
+
+        // We don't have any special handling for suspending and resuming plugins, yet
+        kResultOk
+    }
+
+    unsafe fn process(&self, data: *mut vst3_sys::vst::ProcessData) -> tresult {
+        check_null_ptr!(data);
+
+        if !self.inner.panicked.load(Ordering::Relaxed) {
+            if let Some(result) =
+                catch_process_panic("IAudioProcessor::process", || self.process_unguarded(data))
+            {
+                return result;
+            }
+            self.inner.panicked.store(true, Ordering::SeqCst);
+        }
+
+        // A plugin that panicked outputs silence
+        let data = &*data;
+        let sample_bytes =
+            if data.symbolic_sample_size == vst3_sys::vst::SymbolicSampleSizes::kSample64 as i32 {
+                8
+            } else {
+                4
+            };
+        if !data.outputs.is_null() && data.num_outputs > 0 && data.num_samples > 0 {
+            let outputs = std::slice::from_raw_parts_mut(data.outputs, data.num_outputs as usize);
+            for bus in outputs {
+                if bus.buffers.is_null() || bus.num_channels <= 0 {
+                    continue;
+                }
+                let channels = std::slice::from_raw_parts(bus.buffers, bus.num_channels as usize);
+                for &channel in channels.iter().filter(|c| !c.is_null()) {
+                    std::ptr::write_bytes(
+                        channel as *mut u8,
+                        0,
+                        data.num_samples as usize * sample_bytes,
+                    );
+                }
+                bus.silence_flags = u64::MAX;
+            }
+        }
+
+        kResultOk
     }
 
     unsafe fn get_tail_samples(&self) -> u32 {

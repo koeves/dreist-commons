@@ -84,6 +84,13 @@ fetch() {
 fetch "${CLAP_WRAPPER[@]}"
 fetch "${AUDIOUNIT_SDK[@]}"
 fetch "${CLAP_SDK[@]}"
+# Our fixes to clap-wrapper (patches/, each explained in its header), on a
+# clean checkout every run.
+git -C "$work/src/clap-wrapper" checkout -q -- .
+for p in "$here"/patches/*.patch; do
+    [ -f "$p" ] || continue
+    git -C "$work/src/clap-wrapper" apply "$p" || { echo "Patch does not apply: $p" >&2; exit 1; }
+done
 [ "$fetch_only" = 0 ] || exit 0
 
 if [ -z "$clap" ] || [ -z "$subtype" ] || [ -z "$bundle_id" ]; then

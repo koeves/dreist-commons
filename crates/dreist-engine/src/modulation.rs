@@ -110,6 +110,16 @@ impl Modulator {
         }
     }
 
+    /// The LFOs' running phase (0..1, the shape's start included), for
+    /// the editor's moving plot; None for the other types.
+    pub fn phase(&self) -> Option<f32> {
+        match &self.generator {
+            Gen::Lfo(l) => Some(l.phase.rem_euclid(1.0) as f32),
+            Gen::Morph(l) => Some(l.phase.rem_euclid(1.0) as f32),
+            _ => None,
+        }
+    }
+
     /// [re:b4277f] (load).
     pub fn from_node(n: &Node, sr: f32, seed: u32) -> Option<Modulator> {
         let kind = ModulatorType::ALL.iter().copied().find(|t| Some(t.name()) == n.attr("Type"))?;

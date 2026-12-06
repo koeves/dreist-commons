@@ -70,6 +70,13 @@ if [ -z "$app" ]; then
     echo "Nothing to install next to this script ($here); --app <Name> names the app to remove" >&2
     exit 2
 fi
+# A plain name: it ends up in the paths removed on uninstall.
+case "$app" in
+    *[!A-Za-z0-9_-]* | -*)
+        echo "Not an app name: $app" >&2
+        exit 2
+        ;;
+esac
 bin=$(printf '%s' "$app" | tr '[:upper:]' '[:lower:]')
 
 destdir=${DESTDIR:-}

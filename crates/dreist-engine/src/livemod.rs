@@ -109,6 +109,9 @@ pub struct LiveSnapshot {
     /// source value from the block's mean ([re:37ad21]).
     pub mod_params: [[f32; crate::modulation::MAX_PARAMS]; 16],
     pub mod_out: [f32; 16],
+    /// Per modulator slot: an LFO's running phase (0..1), −1 for the other
+    /// types and empty slots.
+    pub mod_phase: [f32; 16],
 }
 
 impl Default for LiveSnapshot {
@@ -122,6 +125,7 @@ impl Default for LiveSnapshot {
             fx: [[-1.0; crate::fx::FX_LIVE]; 6],
             mod_params: [[-1.0; crate::modulation::MAX_PARAMS]; 16],
             mod_out: [0.0; 16],
+            mod_phase: [-1.0; 16],
         }
     }
 }

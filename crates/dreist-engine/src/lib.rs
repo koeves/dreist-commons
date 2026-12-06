@@ -11,6 +11,7 @@ pub mod fx;
 pub mod gsa;
 pub mod harness;
 pub mod hold;
+pub mod jobs;
 pub mod live;
 pub mod livemod;
 pub mod load;

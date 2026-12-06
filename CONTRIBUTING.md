@@ -15,7 +15,9 @@
 - **No issue**: small fixes, docs, chores and dependency bumps go straight to a pull request with a conventional title.
 - **Larger work**: one tracking issue with sub-issues or a checklist, in dreist-commons when it spans repos. No project board.
 - **Rules**: `dev` and `main` take changes only through pull requests with green checks.
-- **Dependabot**: targets `dev`. Patch, minor and Actions updates merge on their own when green.
+- **Dependabot**: targets `dev`. Patch and minor updates merge on their own when green, majors wait for a review.
+- **Actions**: pinned to a commit SHA with the version in a comment. Dependabot bumps both.
+- **Dependency checks**: `cargo deny check` (deny.toml) runs on every pull request.
 
 ## Checks
 

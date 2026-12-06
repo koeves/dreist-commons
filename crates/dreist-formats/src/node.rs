@@ -22,6 +22,9 @@ pub struct Node {
     pub version: Option<u32>,
     /// Attributes other than `name` and `version`, in document order.
     pub attrs: Vec<(String, String)>,
+    /// Element text of a leaf stored as text instead of a `string`
+    /// attribute (the factory's `AudioFileManager` paths).
+    pub text: Option<Box<str>>,
     pub children: Vec<Node>,
 }
 
@@ -36,15 +39,29 @@ pub struct Modulated {
     pub macros: Vec<(u32, f32)>,
 }
 
+/// The deepest element nesting [`Node::parse`] accepts (documents nest a
+/// handful of levels).
+pub const MAX_DEPTH: usize = 256;
+
 impl Node {
     pub fn parse(text: &str) -> Result<Node, Error> {
         let doc = roxmltree::Document::parse(text)?;
+        // Building the tree recurses once per level: a damaged or hostile
+        // file nested thousands deep would overflow the stack.
+        let mut depth = vec![0u32; doc.descendants().count()];
+        for e in doc.descendants().filter(|n| n.is_element()) {
+            let d = e.parent().map_or(0, |p| depth[p.id().get_usize()]) + 1;
+            if d as usize > MAX_DEPTH {
+                return Err(Error::Structure(format!("elements nested deeper than {MAX_DEPTH}")));
+            }
+            depth[e.id().get_usize()] = d;
+        }
         Ok(Self::from_xml(doc.root_element()))
     }
 
     /// A new element with a class and optional instance name.
     pub fn new(class: &str, name: Option<&str>) -> Node {
-        Node { class: class.into(), name: name.map(Into::into), version: None, attrs: Vec::new(), children: Vec::new() }
+        Node { class: class.into(), name: name.map(Into::into), version: None, attrs: Vec::new(), text: None, children: Vec::new() }
     }
 
     /// Set (or replace) an attribute.
@@ -84,7 +101,10 @@ impl Node {
             out.push_str(&format!(" {k}=\"{}\"", esc(v)));
         }
         if self.children.is_empty() {
-            out.push_str(" />\n");
+            match &self.text {
+                Some(t) => out.push_str(&format!(">{}</{}>\n", esc(t), self.class)),
+                None => out.push_str(" />\n"),
+            }
             return;
         }
         out.push_str(">\n");
@@ -96,7 +116,7 @@ impl Node {
     }
 
     fn from_xml(e: roxmltree::Node) -> Node {
-        let mut node = Node { class: e.tag_name().name().to_owned(), name: None, version: None, attrs: Vec::new(), children: Vec::new() };
+        let mut node = Node { class: e.tag_name().name().to_owned(), name: None, version: None, attrs: Vec::new(), text: None, children: Vec::new() };
         for a in e.attributes() {
             match a.name() {
                 "name" => node.name = Some(a.value().to_owned()),
@@ -109,6 +129,11 @@ impl Node {
             }
         }
         node.children = e.children().filter(|c| c.is_element()).map(Self::from_xml).collect();
+        if node.children.is_empty() {
+            if let Some(t) = e.text().filter(|t| !t.is_empty()) {
+                node.text = Some(t.into());
+            }
+        }
         node
     }
 
@@ -183,13 +208,14 @@ impl Node {
         self.children_of(class).find(|c| c.name.as_deref() == Some(name))
     }
 
-    /// Value of a named string leaf ([re:05b513], [re:f7fa23], `VFixedString_N`).
+    /// Value of a named string leaf ([re:05b513], [re:f7fa23], `VFixedString_N`);
+    /// leaves written as element text (the factory's file paths) read the same.
     pub fn string(&self, name: &str) -> Option<&str> {
         self.children
             .iter()
             .filter(|c| c.class == "VString" || c.class == "FixedString" || c.class.starts_with("VFixedString_"))
             .find(|c| c.name.as_deref() == Some(name))
-            .and_then(|c| c.attr("string"))
+            .and_then(|c| c.attr("string").or(c.text.as_deref()))
     }
 
     /// Trailing integer of the instance name: `Pad12` -> 12, `S3` -> 3.
@@ -251,6 +277,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn deep_nesting_is_an_error_not_a_stack_overflow() {
+        let deep = |n: usize| format!("{}{}", "<a>".repeat(n), "</a>".repeat(n));
+        assert!(Node::parse(&deep(MAX_DEPTH)).is_ok());
+        assert!(matches!(Node::parse(&deep(MAX_DEPTH + 1)), Err(Error::Structure(_))));
+        assert!(Node::parse(&deep(200_000)).is_err());
+    }
+
+    #[test]
     fn f32_reads_finite_numbers_only() {
         let n = Node::parse(r#"<a x="0.25" y="NaN" z="-inf" w="1e99" v=" 2" />"#).unwrap();
         assert_eq!((n.f32("x"), n.f32("y"), n.f32("z"), n.f32("w"), n.f32("missing")), (Some(0.25), None, None, None, None));
@@ -263,5 +297,16 @@ mod tests {
         n.set("text", "one\ntwo\tthree\r\n<&\"");
         let back = Node::parse(&n.to_xml()).unwrap();
         assert_eq!(back.attr("text"), n.attr("text"));
+    }
+
+    /// Leaves written as element text (the factory's AudioFileManager
+    /// paths) read through `string` and keep their form on a save.
+    #[test]
+    fn element_text_leaves_round_trip() {
+        let n = Node::parse("<root><VString name=\"AudioFile0Path\">samples/a.wav</VString></root>").unwrap();
+        assert_eq!(n.string("AudioFile0Path"), Some("samples/a.wav"));
+        let xml = n.to_xml();
+        assert!(xml.contains(">samples/a.wav</VString>"), "{xml}");
+        assert_eq!(Node::parse(&xml).unwrap(), n);
     }
 }

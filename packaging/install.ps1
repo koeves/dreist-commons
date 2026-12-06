@@ -63,6 +63,11 @@ if (-not $app) {
     [Console]::Error.WriteLine("Nothing to install next to this script ($here); --app <Name> names the app to remove")
     exit 2
 }
+# A plain name: it ends up in the paths removed on uninstall.
+if ($app -notmatch '^[A-Za-z0-9_][A-Za-z0-9_-]*$') {
+    [Console]::Error.WriteLine("Not an app name: $app")
+    exit 2
+}
 
 $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
     [Security.Principal.WindowsBuiltInRole]::Administrator)

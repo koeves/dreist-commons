@@ -13,4 +13,5 @@ pub mod timeline;
 pub mod transmodvis;
 pub mod uistate;
 pub mod undo;
+pub mod unsaved;
 pub mod zoomslider;

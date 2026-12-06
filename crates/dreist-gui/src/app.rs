@@ -19,8 +19,11 @@ pub enum UiEvent {
     ValueChanged { path: Vec<usize>, name: String, id: i32, value: f32 },
     /// A text box edit was committed (Enter or focus loss).
     TextCommitted { path: Vec<usize>, name: String, text: String },
-    /// Mouse wheel over a custom control (`dy` in lines, positive = up).
-    Wheel { path: Vec<usize>, overload: String, dy: f32 },
+    /// Mouse wheel over a custom control: `dy` the dominant axis in lines
+    /// (positive = up), `dx` the sideways part of a sideways swipe or a
+    /// shift + wheel in lines (positive = towards the left end, as `dy` up
+    /// is towards the top), else 0.
+    Wheel { path: Vec<usize>, overload: String, dy: f32, dx: f32 },
     /// A popup menu item was chosen.
     MenuSelected { anchor: Vec<usize>, name: String, index: usize },
     /// A keyboard shortcut while no text box is being edited: "c", "v",
@@ -481,27 +484,7 @@ impl App {
 
     /// The nearest interactive control on `path` (innermost first).
     fn interactive(&self, path: &[usize]) -> Option<Vec<usize>> {
-        (0..=path.len())
-            .rev()
-            .map(|n| &path[..n])
-            .find(|p| {
-                self.ctrl(p).is_some_and(|c| {
-                    matches!(
-                        c.class.as_str(),
-                        "CtrlButton"
-                            | "CtrlPopupButton"
-                            | "CtrlKnob"
-                            | "CtrlTransmodKnob"
-                            | "CtrlSlider"
-                            | "CtrlTransmodSlider"
-                            | "CtrlPanSlider"
-                            | "CtrlRangeSlider"
-                            | "CtrlDisclosureButton"
-                            | "CtrlScrollBar"
-                    ) && c.enabled
-                })
-            })
-            .map(<[usize]>::to_vec)
+        (0..=path.len()).rev().map(|n| &path[..n]).find(|p| self.ctrl(p).is_some_and(|c| stock_interactive(&c.class) && c.enabled)).map(<[usize]>::to_vec)
     }
 
     /// Absolute origin of the control at `path` (a stale path stops at
@@ -529,26 +512,54 @@ impl App {
         UiEvent::Mouse { path, overload, kind, x: self.mouse.0 - ox as f32, y: self.mouse.1 - oy as f32 }
     }
 
-    /// Open a popup menu under the control at `anchor`.
+    /// Open a popup menu under the control at `anchor`, at least as wide
+    /// ([re:0e12f0]: the caller's width). A large area (a grid, a list, a
+    /// song or mixer body) is no button to hang a menu under: its menus
+    /// open at the pointer, sized to their items (see [`menu_at_pointer`]).
     pub fn open_menu(&mut self, anchor: &[usize], items: Vec<String>, checked: Option<usize>) {
-        self.hide_tooltip();
+        if self.ctrl(anchor).is_some_and(menu_at_pointer) {
+            return self.open_menu_at_pointer(anchor, items, checked);
+        }
         let (ax, ay) = self.origin(anchor);
         let (aw, ah) = self.ctrl(anchor).map(|c| (c.rect.w, c.rect.h)).unwrap_or((100, 20));
+        self.open_menu_in(anchor, items, checked, Rect::new(ax, ay, aw, ah));
+    }
+
+    /// Open a popup menu for `anchor` at the pointer (a click inside a
+    /// large area such as a grid): sized to its items, not to the area.
+    pub fn open_menu_at_pointer(&mut self, anchor: &[usize], items: Vec<String>, checked: Option<usize>) {
+        let (x, y) = (self.mouse.0.round() as i32, self.mouse.1.round() as i32);
+        self.open_menu_in(anchor, items, checked, Rect::new(x, y, 0, 0));
+    }
+
+    /// A menu below `under` (window coordinates), at least as wide.
+    fn open_menu_in(&mut self, anchor: &[usize], items: Vec<String>, checked: Option<usize>, under: Rect) {
+        self.hide_tooltip();
+        let (ax, ay, aw, ah) = (under.x, under.y, under.w, under.h);
         let w = crate::menu::menu_width(&self.skin.styles, &mut self.fonts, &items, checked, aw as f32);
         let attached = self.ctrl(anchor).is_some_and(|c| c.class == "CtrlPopupButton");
         let mut m = crate::menu::Menu { anchor: anchor.to_vec(), items, checked, x: ax as f32, y: (ay + ah) as f32, w, hover: None, attached };
-        let (rw, rh) = (self.root.rect.w as f32, self.root.rect.h as f32);
-        // [re:0e12f0].
-        if m.y + m.height() > rh {
-            m.y = (rh - m.height()).max(0.0);
-        }
-        if m.x + m.w > rw {
-            m.x = (rw - m.w - 2.0).max(0.0);
-        }
+        (m.x, m.y) = menu_origin((m.x, m.y), (m.w, m.height()), (self.root.rect.w as f32, self.root.rect.h as f32));
         self.menu = Some(m);
         self.pressed = None;
         self.menu_press = None;
         self.menu_drag_from = (self.v2_controls && self.left_held).then_some(self.press_at);
+    }
+
+    /// The modifier keys changed without a pointer move: the transmod
+    /// cursor of the control under the pointer follows option at once
+    /// (not during a drag, which keeps its press's cursor).
+    pub fn modifiers_changed(&mut self) {
+        if self.pressed.is_some() || self.split_drag.is_some() {
+            return;
+        }
+        let (x, y) = self.mouse;
+        let hit = self.hit(x, y);
+        let Some(c) = self.ctrl(&hit).filter(|c| c.enabled) else { return };
+        let (ox, oy) = self.origin(&hit);
+        if let Some(cur) = crate::cursor::transmod(c, x - ox as f32, y - oy as f32, self.mods.alt) {
+            self.cursor = cur;
+        }
     }
 
     pub fn mouse_move(&mut self, x: f32, y: f32) -> Vec<UiEvent> {
@@ -880,9 +891,11 @@ impl App {
                 } else if base_part || !depth {
                     self.v2_set(path, (v0 + d).clamp(0.0, 1.0), base_part, &mut out);
                 } else {
-                    // The modulation end moves; knobs snap it onto the base.
+                    // The modulation end moves and snaps onto the base, so
+                    // a drag back to the base clears the depth (the
+                    // original snaps only on knobs).
                     let base = c.attr_f32("baseValue", 0.0);
-                    let snap = (class == "CtrlTransmodKnob").then_some(fine);
+                    let snap = Some(fine);
                     let dep = v2::depth_after(base, v0 * 2.0 - 1.0, d, snap);
                     self.v2_set(path, (dep + 1.0) / 2.0, false, &mut out);
                 }
@@ -1013,7 +1026,8 @@ impl App {
     }
 
     pub fn mouse_wheel(&mut self, dy: f32) -> Vec<UiEvent> {
-        self.damage_only(|a| a.mouse_wheel_events(dy))
+        let dx = if self.mods.shift { dy } else { 0.0 };
+        self.damage_only(|a| a.mouse_wheel_events(dy, dx))
     }
 
     /// A wheel or trackpad scroll: `dx` / `dy` as the platform reports
@@ -1061,10 +1075,18 @@ impl App {
             });
         }
         let d = if dy.abs() >= dx.abs() { dy } else { dx };
-        self.mouse_wheel(if lines { d } else { d / 18.0 })
+        let side = if dx.abs() > dy.abs() {
+            dx
+        } else if self.mods.shift && dx == 0.0 {
+            dy
+        } else {
+            0.0
+        };
+        let unit = |v: f32| if lines { v } else { v / 18.0 };
+        self.damage_only(|a| a.mouse_wheel_events(unit(d), unit(side)))
     }
 
-    fn mouse_wheel_events(&mut self, dy: f32) -> Vec<UiEvent> {
+    fn mouse_wheel_events(&mut self, dy: f32, dx: f32) -> Vec<UiEvent> {
         let hit = self.hit(self.mouse.0, self.mouse.1);
         if let Some(p) = self.stepper_at(&hit) {
             return self.step(&p, dy.signum());
@@ -1072,7 +1094,7 @@ impl App {
         let Some(p) = self.custom(&hit) else { return Vec::new() };
         let overload = self.ctrl(&p).map(|c| c.overload.clone()).unwrap_or_default();
         self.dirty = true;
-        vec![UiEvent::Wheel { path: p, overload, dy }]
+        vec![UiEvent::Wheel { path: p, overload, dy, dx }]
     }
 
     /// Escape: an open menu closes ([re:f3a7e2]; the same in both
@@ -2009,14 +2031,18 @@ impl App {
     /// The tree's drawable state, to repaint only what changes until
     /// [`App::invalidate_changes`].
     pub fn marks(&self) -> Marks {
-        fn walk(c: &Ctrl, x: i32, y: i32, out: &mut Vec<(u64, crate::ctrl::Rect)>) {
-            out.push((c.draw_hash(), crate::ctrl::Rect::new(x, y, c.rect.w, c.rect.h)));
+        // A labeller draws its children's names next to them: a child's
+        // change repaints the labeller too.
+        fn walk(c: &Ctrl, x: i32, y: i32, label: Option<crate::ctrl::Rect>, out: &mut Vec<(u64, crate::ctrl::Rect)>) {
+            let r = crate::ctrl::Rect::new(x, y, c.rect.w, c.rect.h);
+            out.push((c.draw_hash(), label.map_or(r, |l| l.union(&r))));
+            let label = (c.class == "CtrlLabeller").then_some(r);
             for k in &c.children {
-                walk(k, x + k.rect.x, y + k.rect.y, out);
+                walk(k, x + k.rect.x, y + k.rect.y, label, out);
             }
         }
         let mut v = Vec::with_capacity(self.marks_len.get());
-        walk(&self.root, self.root.rect.x, self.root.rect.y, &mut v);
+        walk(&self.root, self.root.rect.x, self.root.rect.y, None, &mut v);
         self.marks_len.set(v.len());
         Marks(v)
     }
@@ -2108,10 +2134,12 @@ impl App {
             self.dirty = true;
             return false;
         }
+        // A control's outline can reach half a stroke past its rectangle.
+        let pad = |r: crate::ctrl::Rect| crate::ctrl::Rect::new(r.x - 1, r.y - 1, r.w + 2, r.h + 2);
         for (a, b) in after.0.iter().zip(&before.0) {
             if a.0 != b.0 {
-                self.invalidate_rect(b.1);
-                self.invalidate_rect(a.1);
+                self.invalidate_rect(pad(b.1));
+                self.invalidate_rect(pad(a.1));
             }
         }
         true
@@ -2299,6 +2327,40 @@ pub fn stepper_text(v: f32, step: f32) -> String {
     if step.fract() == 0.0 { format!("{}", v.round() as i64) } else { format!("{v:.2}") }
 }
 
+/// Where a menu of `size` asked for at `at` opens inside a window of
+/// `window` size ([re:0e12f0]): one running off the bottom moves up to fit,
+/// one running off the right moves to W − w − 2.
+pub fn menu_origin(at: (f32, f32), size: (f32, f32), window: (f32, f32)) -> (f32, f32) {
+    let (mut x, mut y) = at;
+    if y + size.1 > window.1 {
+        y = (window.1 - size.1).max(0.0);
+    }
+    if x + size.0 > window.0 {
+        x = (window.0 - size.0 - 2.0).max(0.0);
+    }
+    (x, y)
+}
+
+/// Areas wider or taller than these are no buttons: a menu opened for one
+/// opens at the pointer.
+pub const MENU_ANCHOR_MAX_W: i32 = 300;
+pub const MENU_ANCHOR_MAX_H: i32 = 100;
+
+/// Whether a menu for `c` opens at the pointer rather than under it: a
+/// large area, unless it is a popup button.
+pub fn menu_at_pointer(c: &Ctrl) -> bool {
+    c.class != "CtrlPopupButton" && (c.rect.w > MENU_ANCHOR_MAX_W || c.rect.h > MENU_ANCHOR_MAX_H)
+}
+
+/// A stock control class that takes the pointer itself (buttons, knobs,
+/// sliders, scroll bars).
+pub fn stock_interactive(class: &str) -> bool {
+    matches!(
+        class,
+        "CtrlButton" | "CtrlPopupButton" | "CtrlKnob" | "CtrlTransmodKnob" | "CtrlSlider" | "CtrlTransmodSlider" | "CtrlPanSlider" | "CtrlRangeSlider" | "CtrlDisclosureButton" | "CtrlScrollBar"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2330,6 +2392,30 @@ mod tests {
         app.mouse_down(MouseButton::Left);
         app.mouse_move(110.0, 19.0);
         assert!((get(&app, "valueHigh") - 0.9).abs() < 1e-4);
+        app.mouse_up(MouseButton::Left);
+    }
+
+    /// Option pressed or released over a transmod control switches its
+    /// cursor without a pointer move; a drag keeps its press's cursor.
+    #[test]
+    fn option_alone_switches_the_transmod_cursor() {
+        let skin = Skin { dir: "/nonexistent".into(), ours: "/nonexistent".into(), theme: String::new(), styles: crate::style::StyleSheet::new(), cache: Default::default() };
+        let mut knob = Ctrl { class: "CtrlTransmodKnob".into(), name: "K".into(), rect: crate::ctrl::Rect::new(10, 10, 32, 32), visible: true, enabled: true, ..Ctrl::default() };
+        knob.set_attr("editingDepth", "true".into());
+        let root = Ctrl { class: "root".into(), rect: crate::ctrl::Rect::new(0, 0, 100, 100), visible: true, enabled: true, children: vec![knob], ..Ctrl::default() };
+        let mut app = App::new(skin, root);
+        app.mouse_move(26.0, 26.0);
+        assert_eq!(app.cursor, crate::cursor::Cursor::image("TransmodBoth"));
+        app.mods.alt = true;
+        app.modifiers_changed();
+        assert_eq!(app.cursor, crate::cursor::Cursor::image("TransmodPrimary"));
+        app.mods.alt = false;
+        app.modifiers_changed();
+        assert_eq!(app.cursor, crate::cursor::Cursor::image("TransmodBoth"));
+        app.mouse_down(MouseButton::Left);
+        app.mods.alt = true;
+        app.modifiers_changed();
+        assert_eq!(app.cursor, crate::cursor::Cursor::image("TransmodBoth"), "the drag keeps its cursor");
         app.mouse_up(MouseButton::Left);
     }
 
@@ -2513,7 +2599,9 @@ mod tests {
             step(&mut app, [30, 50], "#204060", &[]);
             // One bar's state: that bar.
             step(&mut app, [30, 70], "#204060", &[b]);
-            // The other bar and a plain control.
+            // The other bar and a plain control (with a pixel round it for
+            // an outline).
+            let plain = crate::ctrl::Rect::new(plain.x - 1, plain.y - 1, plain.w + 2, plain.h + 2);
             step(&mut app, [10, 70], "#406080", &[a, plain, plain]);
             // Back to an earlier state: still repainted.
             step(&mut app, [30, 50], "#406080", &[a, b]);
@@ -2576,6 +2664,27 @@ mod tests {
             assert_eq!(app.frame_damage.as_ref().map(|d| d.len()), Some(1), "scale {scale}");
             assert!(app.frame_damage.as_ref().unwrap()[0].w < 100, "scale {scale}");
         }
+    }
+
+    #[test]
+    fn custom_controls_get_the_sideways_wheel() {
+        let skin = Skin { dir: "/nonexistent".into(), ours: "/nonexistent".into(), theme: String::new(), styles: crate::style::StyleSheet::new(), cache: Default::default() };
+        let list = Ctrl { class: "CtrlPanel".into(), overload: "List".into(), rect: crate::ctrl::Rect::new(10, 10, 100, 60), visible: true, enabled: true, ..Ctrl::default() };
+        let root = Ctrl { class: "root".into(), rect: crate::ctrl::Rect::new(0, 0, 120, 80), visible: true, enabled: true, children: vec![list], ..Ctrl::default() };
+        let mut app = App::new(skin, root);
+        app.mouse_move(50.0, 30.0);
+        let wheel = |ev: Vec<UiEvent>| match ev.as_slice() {
+            [UiEvent::Wheel { overload, dy, dx, .. }] if overload == "List" => (*dy, *dx),
+            other => panic!("{other:?}"),
+        };
+        // A plain wheel has no sideways part.
+        assert_eq!(wheel(app.mouse_scroll(0.0, 2.0, true)), (2.0, 0.0));
+        // A sideways swipe keeps its dominant axis in dy and sets dx.
+        assert_eq!(wheel(app.mouse_scroll(-36.0, 9.0, false)), (-2.0, -2.0));
+        // Shift turns the wheel sideways.
+        app.mods.shift = true;
+        assert_eq!(wheel(app.mouse_scroll(0.0, -1.0, true)), (-1.0, -1.0));
+        assert_eq!(wheel(app.mouse_wheel(1.0)), (1.0, 1.0));
     }
 
     #[test]
@@ -2668,6 +2777,28 @@ mod tests {
         assert_eq!(app.ctrl(&[0]).unwrap().attr("dragPart"), Some("primary"));
         app.mouse_move(30.0, 221.0);
         assert_eq!(app.ctrl(&[0]).unwrap().attr("dragPart"), None);
+    }
+
+    /// A transmod slider's depth drag sticks at the base like a knob's, so
+    /// dragging the end back to the base clears the modulation.
+    #[test]
+    fn v2_transmod_slider_depth_snaps_to_the_base() {
+        let mut s = v2_ctrl("CtrlTransmodSlider", "S", crate::ctrl::Rect::new(10, 10, 16, 132), 0.65);
+        s.set_attr("editingDepth", "true".into());
+        s.set_attr("baseValue", "0.5".into());
+        let mut app = v2_app(vec![s]);
+        // The strip (right 4 px) edits the depth: end 0.8, 120 px of travel.
+        app.mouse_move(24.0, 60.0);
+        app.mouse_down(MouseButton::Left);
+        // 0.3 down: the end reaches the base, the depth is 0.
+        assert_eq!(last_value(&app.mouse_move(24.0, 96.0)), Some(0.5));
+        // 0.1 further it still sticks.
+        assert_eq!(last_value(&app.mouse_move(24.0, 108.0)), None);
+        assert_eq!(app.ctrl(&[0]).unwrap().value, 0.5);
+        // Past the zone it lags the pointer by 0.1: end 0.4, depth −0.1.
+        let v = last_value(&app.mouse_move(24.0, 120.0)).unwrap();
+        assert!((v - 0.45).abs() < 1e-5, "{v}");
+        app.mouse_up(MouseButton::Left);
     }
 
     #[test]
@@ -2787,6 +2918,34 @@ mod tests {
         let plain = app.menu.as_ref().unwrap().w;
         app.open_menu(&[0], items(), Some(1));
         assert_eq!(app.menu.as_ref().unwrap().w, plain + 20.0);
+    }
+
+    /// A menu opened at the pointer inside a large area (a pattern grid's
+    /// step menu) is as wide as its items, not as the area.
+    #[test]
+    fn menus_at_the_pointer_fit_their_items() {
+        let mut app = v2_app(vec![v2_ctrl("CtrlPanel", "Grid", crate::ctrl::Rect::new(10, 10, 600, 200), 0.0), v2_ctrl("CtrlButton", "B", crate::ctrl::Rect::new(10, 220, 150, 20), 0.0)]);
+        let items = || vec!["Pen Tool".to_string(), "Erase Tool".into()];
+        // A button's menu hangs under it, at least as wide.
+        app.mouse_move(20.0, 230.0);
+        app.open_menu(&[1], items(), None);
+        let m = app.menu.as_ref().unwrap();
+        assert_eq!((m.x, m.y, m.w), (10.0, 240.0, 150.0));
+        app.mouse_move(200.0, 50.0);
+        app.open_menu(&[0], items(), None);
+        let m = app.menu.as_ref().unwrap();
+        assert!(m.w < 100.0, "a large anchor: at the pointer, {}", m.w);
+        assert_eq!((m.x, m.y), (200.0, 50.0));
+        app.open_menu_at_pointer(&[0], items(), None);
+        let m = app.menu.as_ref().unwrap();
+        assert!(m.w < 100.0, "{}", m.w);
+        assert_eq!((m.x, m.y), (200.0, 50.0));
+        // Near the right and bottom edges it moves inside the window.
+        app.mouse_move(395.0, 395.0);
+        app.open_menu(&[0], items(), None);
+        let m = app.menu.as_ref().unwrap();
+        assert!(m.x + m.w <= 400.0 && m.y + m.height() <= 400.0, "{} {} {}", m.x, m.y, m.w);
+        assert_eq!((m.x, m.y), menu_origin((395.0, 395.0), (m.w, m.height()), (400.0, 400.0)));
     }
 
     /// [re:9c68e5]: second-generation menu items are picked on the
