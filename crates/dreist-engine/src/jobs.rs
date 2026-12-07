@@ -1,14 +1,23 @@
 //! Background threads that must not outlive the library: preview decodes,
 //! waveform peaks, exports and file searches. A plugin host may unload the
 //! plugin right after its last instance goes, and a thread still running
-//! would execute code that is gone, so the last instance waits for them
-//! ([`wait_idle`]) before it returns.
+//! would execute code that is gone, so the last instance asks them to stop
+//! and waits for them ([`stop_all`]) before it returns. Long jobs (exports,
+//! file searches) end early when [`stopping`] is set.
 
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 static THREADS: Mutex<Vec<JoinHandle<()>>> = Mutex::new(Vec::new());
+static STOPPING: AtomicBool = AtomicBool::new(false);
+
+/// Whether the jobs are being stopped ([`stop_all`]): a long job checks
+/// this and ends early.
+pub fn stopping() -> bool {
+    STOPPING.load(Ordering::Acquire)
+}
 
 fn threads() -> std::sync::MutexGuard<'static, Vec<JoinHandle<()>>> {
     THREADS.lock().unwrap_or_else(|e| e.into_inner())
@@ -52,6 +61,16 @@ pub fn wait_idle(timeout: Duration) -> bool {
         }
         std::thread::sleep(Duration::from_millis(5));
     }
+}
+
+/// Ask every tracked job to stop ([`stopping`]), wait up to `timeout` for
+/// them to end ([`wait_idle`]), then clear the request so later jobs run;
+/// false when some still ran at the deadline.
+pub fn stop_all(timeout: Duration) -> bool {
+    STOPPING.store(true, Ordering::Release);
+    let idle = wait_idle(timeout);
+    STOPPING.store(false, Ordering::Release);
+    idle
 }
 
 #[cfg(test)]
