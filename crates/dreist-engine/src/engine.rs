@@ -823,6 +823,12 @@ impl Dreist {
         self.preview.is_some()
     }
 
+    /// The preview voice's sample (its address, to compare with the
+    /// editor's) and frame ([re:284040]), while it plays.
+    pub fn preview_playback(&self) -> Option<(usize, u32)> {
+        self.preview.as_ref().map(|p| (Arc::as_ptr(&p.data) as usize, p.pos as u32))
+    }
+
     fn render_preview(&mut self, l: &mut [f32], r: &mut [f32]) {
         let Some(pv) = self.preview.as_mut() else { return };
         let g = dreist_dsp::convert::gain_to_amp(self.preview_volume);
@@ -1275,15 +1281,25 @@ impl Dreist {
     /// [re:84504f] (`e_setCurrentTime` 0x1c): the
     /// transport position; the song resyncs when active,
     /// else every engine needs a resync. Stopped, it is also where the
-    /// next start begins.
+    /// next start begins. While the internal transport plays the song
+    /// jumps there at once (the original's editor only moves it while
+    /// stopped; this departs from it on purpose). While the host plays,
+    /// the host owns the position and this does nothing.
     pub fn set_current_time(&mut self, t: f64) {
         let t = t.max(0.0);
+        if self.playing && self.host_playing {
+            return;
+        }
         if t == self.ppq && (self.playing || t == self.locate) {
             return;
         }
         self.ppq = t;
         if self.song.active {
-            self.cursor = SongCursor::new();
+            if self.playing {
+                self.cursor.jump();
+            } else {
+                self.cursor = SongCursor::new();
+            }
         } else {
             for e in &mut self.engines {
                 e.state.needs_resync = true;
@@ -1692,11 +1708,13 @@ impl Dreist {
             }
             ChangeKind::Stop => self.msg_stop(c.engine, true),
             ChangeKind::Resync => {
-                // Song resync [re:662b0c].
+                // Song resync [re:662b0c]: song-sent for every engine, so
+                // the gates it closes are not the user's stops.
                 if self.song.active {
                     for e in &mut self.engines {
                         e.state.gate = false;
                     }
+                    self.rec_skip = [true; ENGINES];
                 }
             }
         }
@@ -3011,6 +3029,23 @@ mod tests {
         assert!(l.iter().all(|v| v.is_finite()));
     }
 
+    /// The preview voice reports its sample and frame while it plays, and
+    /// nothing once it ended (the slicer's play position, Dreist #165).
+    #[test]
+    fn preview_reports_its_position() {
+        let mut g = Dreist::empty(44_100.0, RenderOptions::default());
+        let data = std::sync::Arc::new(dreist_dsp::voice::SampleData { left: vec![0.5; 1000], right: None, sample_rate: 44_100.0 });
+        assert_eq!(g.preview_playback(), None);
+        g.start_preview_region(data.clone(), 100, 1000, false);
+        let (mut l, mut r) = (vec![0.0; 256], vec![0.0; 256]);
+        g.process(&mut l, &mut r);
+        assert_eq!(g.preview_playback(), Some((std::sync::Arc::as_ptr(&data) as usize, 356)));
+        for _ in 0..4 {
+            g.process(&mut l, &mut r);
+        }
+        assert_eq!(g.preview_playback(), None, "ended");
+    }
+
     /// [re:d45697] [re:37ad21]: each modulator slot reports the parameters
     /// its last block used and its output; an empty slot −1 and 0.
     #[test]
@@ -3151,6 +3186,43 @@ mod tests {
         assert!(run(&mut g, &mut l, &mut r).len() > 1, "steps while playing");
         g.stop();
         assert_eq!(run(&mut g, &mut l, &mut r).len(), 1, "holds its step after the stop");
+    }
+
+    /// The transport position moves while the internal transport plays the
+    /// song: the next block resyncs there. While the host plays it owns
+    /// the position.
+    #[test]
+    fn song_jumps_while_it_plays() {
+        use crate::song::{ChangeKind, SongPart};
+        let doc = dreist_formats::Node::parse(r#"<root version="3000"><Engine name="Engine0" /></root>"#).unwrap();
+        let mut g = Dreist::from_document(&doc, std::path::Path::new("."), 44_100.0, RenderOptions::default(), &mut Default::default()).unwrap();
+        g.song.active = true;
+        g.song.tracks = vec![vec![SongPart { start: 0.0, length: 4.0, pattern: 0, phase: 0.0, mute: false }, SongPart { start: 8.0, length: 4.0, pattern: 0, phase: 0.0, mute: false }]];
+        let (mut l, mut r) = (vec![0.0; 512], vec![0.0; 512]);
+        g.start();
+        for _ in 0..20 {
+            g.process(&mut l, &mut r);
+        }
+        let resynced = |g: &Dreist| g.changes.iter().any(|c| c.kind == ChangeKind::Resync);
+        assert!(!resynced(&g));
+        for t in [9.0, 2.0, 2.25, 0.5] {
+            g.set_current_time(t);
+            assert_eq!(g.ppq, t);
+            assert!(g.is_playing(), "keeps playing");
+            g.process(&mut l, &mut r);
+            assert!(resynced(&g), "jump to {t}");
+            assert!(g.ppq > t, "plays on from {t}: {}", g.ppq);
+            g.process(&mut l, &mut r);
+            assert!(!resynced(&g), "jump to {t} resyncs once");
+        }
+        g.stop();
+        g.set_transport(true, 120.0, Some(4.0));
+        g.process(&mut l, &mut r);
+        let at = g.ppq;
+        g.set_current_time(12.0);
+        assert_eq!(g.ppq, at, "the host owns the position");
+        g.process(&mut l, &mut r);
+        assert!(!resynced(&g));
     }
 
     #[test]

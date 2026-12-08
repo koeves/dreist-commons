@@ -1251,6 +1251,34 @@ mod tests {
         assert!(!g.previewing());
     }
 
+    /// Jumping the playing song with record off leaves no recorded or
+    /// retro parts: the jump's resync and the song's restarts are
+    /// song-sent, not the user's [re:ff4062].
+    #[test]
+    fn song_jumps_record_nothing() {
+        let p = dreist_formats::legacy::content_dir().join(dreist_formats::legacy::DEMO_FACTORY).join("Presets/Hollow.geist");
+        let Ok(proj) = dreist_formats::Project::load(&p) else { return };
+        let mut cache = crate::audio::SampleCache::default();
+        let Some(mut g) = Dreist::from_document(&proj.raw, &dreist_formats::model::samples_dir(&p), 44100.0, RenderOptions::default(), &mut cache) else { return };
+        g.post_message(Message::new(id::SONG_SET_ACTIVE, &[], &[1.0]));
+        g.start();
+        let (mut l, mut r) = (vec![0.0f32; 512], vec![0.0f32; 512]);
+        for _ in 0..200 {
+            g.process(&mut l, &mut r);
+        }
+        g.songrec.events.retain(|e| matches!(e, crate::songrec::SongEvent::NewRetro));
+        assert!(g.songrec.events.len() <= 1, "{:?}", g.songrec.events);
+        g.songrec.events.clear();
+        for t in [96.0, 8.0, 97.3, 40.5, 3.9, 0.0, 64.25, 63.75, 130.0, 12.0] {
+            g.set_current_time(t);
+            for _ in 0..100 {
+                g.process(&mut l, &mut r);
+            }
+            assert!(g.songrec.events.is_empty(), "jump to {t}: {:?}", g.songrec.events);
+            assert!((0..8).all(|k| !g.songrec.held(k)), "jump to {t}: a track is held");
+        }
+    }
+
     #[test]
     fn song_recording_reports_user_pattern_changes() {
         let p = dreist_formats::legacy::content_dir().join(dreist_formats::legacy::DEMO_FACTORY).join("Presets/Hollow.geist");

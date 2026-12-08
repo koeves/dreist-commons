@@ -7,7 +7,7 @@
 //! "active" analysis everywhere ([re:fb32a7] User, else
 //! Master) is the one these fields hold; the other is kept verbatim.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use dreist_dsp::slice::{SLICE_TYPE_NAMES, SlicePoint};
 use dreist_formats::Node;
@@ -155,6 +155,21 @@ impl SliceFile {
         dreist_formats::file::write_atomic(path, self.to_node().to_xml())
     }
 
+    /// The slice info of `sample`, where [`places`] finds it.
+    pub fn load_for(sample: &Path) -> Option<SliceFile> {
+        places().find(sample).and_then(|p| SliceFile::load(&p))
+    }
+
+    /// Save as `sample`'s slice info where [`places`] keeps it (its folder
+    /// made when missing).
+    pub fn save_for(&self, sample: &Path) -> std::io::Result<()> {
+        let p = places().save_path(sample);
+        if let Some(d) = p.parent() {
+            std::fs::create_dir_all(d)?;
+        }
+        self.save(&p)
+    }
+
     /// Analyze a sample ([re:c5ff4b]) into a new sidecar.
     pub fn analyze(left: &[f32], right: Option<&[f32]>) -> SliceFile {
         let mut f = SliceFile::new(left.len() as u32);
@@ -163,9 +178,136 @@ impl SliceFile {
     }
 }
 
+/// Where samples' slice info lives: next to the sample (`kick.gsa` beside
+/// `kick.wav`), or, with `keep`, in `folder` under the sample's full path
+/// (`<folder>/Users/me/Samples/kick.gsa`). Both places are read, the one
+/// written first.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Places {
+    pub folder: Option<PathBuf>,
+    pub keep: bool,
+}
+
+impl Places {
+    /// The copy in `folder`.
+    pub fn stored(&self, sample: &Path) -> Option<PathBuf> {
+        let mut out = self.folder.clone()?;
+        let abs = std::path::absolute(sample).unwrap_or_else(|_| sample.to_path_buf());
+        for c in abs.components() {
+            match c {
+                std::path::Component::Prefix(p) => {
+                    for part in p.as_os_str().to_string_lossy().split(['\\', '/', ':', '?']).filter(|s| !s.is_empty() && *s != ".") {
+                        out.push(part);
+                    }
+                }
+                std::path::Component::Normal(n) => out.push(n),
+                _ => {}
+            }
+        }
+        Some(out.with_extension("gsa"))
+    }
+
+    /// The copy next to the sample.
+    pub fn beside(sample: &Path) -> PathBuf {
+        sample.with_extension("gsa")
+    }
+
+    /// Where saving writes.
+    pub fn save_path(&self, sample: &Path) -> PathBuf {
+        self.stored(sample).filter(|_| self.keep).unwrap_or_else(|| Self::beside(sample))
+    }
+
+    /// The places read, in order: where saving writes, then the other.
+    pub fn locations(&self, sample: &Path) -> Vec<PathBuf> {
+        let first = self.save_path(sample);
+        let rest: Vec<PathBuf> = [Self::beside(sample)].into_iter().chain(self.stored(sample)).filter(|p| *p != first).collect();
+        [vec![first], rest].concat()
+    }
+
+    /// The first existing slice info file.
+    pub fn find(&self, sample: &Path) -> Option<PathBuf> {
+        self.locations(sample).into_iter().find(|p| p.is_file())
+    }
+
+    /// Every existing copy (deleting slice info removes them all).
+    pub fn existing(&self, sample: &Path) -> Vec<PathBuf> {
+        self.locations(sample).into_iter().filter(|p| p.is_file()).collect()
+    }
+}
+
+static PLACES: std::sync::RwLock<Places> = std::sync::RwLock::new(Places { folder: None, keep: false });
+
+thread_local! {
+    static THREAD_PLACES: std::cell::RefCell<Option<Places>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Set where slice info lives (the app's option, at start and when it
+/// changes).
+pub fn configure(p: Places) {
+    if let Ok(mut g) = PLACES.write() {
+        *g = p;
+    }
+}
+
+/// Where slice info lives now.
+pub fn places() -> Places {
+    THREAD_PLACES.with(|t| t.borrow().clone()).unwrap_or_else(|| PLACES.read().map(|g| g.clone()).unwrap_or_default())
+}
+
+/// Run `f` with `p` for this thread only (tests).
+pub fn with_places<R>(p: Places, f: impl FnOnce() -> R) -> R {
+    let old = THREAD_PLACES.with(|t| t.replace(Some(p)));
+    let r = f();
+    THREAD_PLACES.with(|t| *t.borrow_mut() = old);
+    r
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slice_info_lives_beside_or_in_the_folder() {
+        let tmp = std::env::temp_dir().join(format!("dreist-gsa-places-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let (samples, store) = (tmp.join("Samples"), tmp.join("Slice Info"));
+        std::fs::create_dir_all(&samples).unwrap();
+        let wav = samples.join("kick.wav");
+        let beside = samples.join("kick.gsa");
+        let off = Places { folder: Some(store.clone()), keep: false };
+        let on = Places { keep: true, ..off.clone() };
+        let stored = on.stored(&wav).unwrap();
+        assert!(stored.starts_with(&store) && stored.ends_with("Samples/kick.gsa"), "{stored:?}");
+        assert_eq!(off.save_path(&wav), beside, "off: next to the sample");
+        assert_eq!(on.save_path(&wav), stored);
+        assert_eq!(Places::default().locations(&wav), vec![beside.clone()]);
+        // Saving with the option on leaves the sample's folder alone.
+        let mut a = SliceFile::new(1000);
+        a.bpm = 99.0;
+        with_places(on.clone(), || a.save_for(&wav)).unwrap();
+        assert!(stored.is_file() && !beside.exists());
+        assert_eq!(std::fs::read_dir(&samples).unwrap().count(), 0);
+        assert_eq!(with_places(on.clone(), || SliceFile::load_for(&wav)).map(|f| f.bpm), Some(99.0));
+        // With it off the stored copy is still read, until one is saved
+        // beside the sample, which then comes first.
+        assert_eq!(with_places(off.clone(), || SliceFile::load_for(&wav)).map(|f| f.bpm), Some(99.0));
+        a.bpm = 120.0;
+        with_places(off.clone(), || a.save_for(&wav)).unwrap();
+        assert_eq!(with_places(off.clone(), || SliceFile::load_for(&wav)).map(|f| f.bpm), Some(120.0));
+        assert_eq!(with_places(on.clone(), || SliceFile::load_for(&wav)).map(|f| f.bpm), Some(99.0));
+        assert_eq!(off.existing(&wav), vec![beside, stored]);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn stored_paths_keep_the_drive_and_never_leave_the_folder() {
+        let p = Places { folder: Some(PathBuf::from("/store")), keep: true };
+        let s = p.stored(Path::new("/a/../b/x.y.wav")).unwrap();
+        assert!(s.starts_with("/store") && s.ends_with("x.y.gsa"), "{s:?}");
+        assert!(!s.components().any(|c| c == std::path::Component::ParentDir));
+        #[cfg(windows)]
+        assert_eq!(p.stored(Path::new(r"C:\Samples\kick.wav")).unwrap(), PathBuf::from(r"/store\C\Samples\kick.gsa"));
+    }
 
     #[test]
     fn round_trips_installed_sidecars() {

@@ -186,7 +186,9 @@ pub struct Rendered {
 }
 
 /// Render for export. `progress` gets the rendered fraction and returns
-/// false to abort ([re:d5167e]), which is the error "aborted".
+/// false to abort ([re:d5167e]), which is the error "aborted"; the render
+/// also aborts when the background jobs are being stopped
+/// ([`crate::jobs::stopping`]: the library is about to unload).
 pub fn render_export(doc: &Node, samples: &Path, sr: u32, opts: &Options, progress: &mut dyn FnMut(f32) -> bool) -> Result<Rendered, String> {
     let mut doc = doc.clone();
     // Patterns, not the song, for pattern sources; other engines' patterns
@@ -232,7 +234,7 @@ pub fn render_export(doc: &Node, samples: &Path, sr: u32, opts: &Options, progre
     // The mixdown sums every output, so it renders them all.
     let subs = if opts.files == Files::Mixdown { SUB_OUTPUTS } else { outputs.iter().copied().max().unwrap_or(0).min(SUB_OUTPUTS) };
     g.start();
-    let (ml, mr, sub) = render_multi_progress(&mut g, frames, 512, subs, progress).ok_or("aborted")?;
+    let (ml, mr, sub) = render_multi_progress(&mut g, frames, 512, subs, &mut |f| !crate::jobs::stopping() && progress(f)).ok_or("aborted")?;
     let bufs: Vec<(Vec<f32>, Vec<f32>)> = outputs
         .iter()
         .map(|&o| match (opts.files, o) {
