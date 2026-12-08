@@ -2776,7 +2776,7 @@ impl<'s> Renderer<'s> {
         xs.push(b.w);
         let cell = |p: &mut Painter, i: usize, y: f32, h: f32, t: &str, colour: Colour| {
             let r = RectF::new(xs[i] + 3.0, y, (xs[i + 1] - xs[i] - 6.0).max(0.0), h);
-            let t = p.fonts.shorten(&font, t, r.w, Shorten::End);
+            let t = p.fonts.shorten(&font, t, r.w, Shorten::Ellipsis);
             p.text(r, &t, colour, &font, HAlign::Left, VAlign::Center);
         };
         let col_div = col("colColumnDivider");
