@@ -1965,6 +1965,12 @@ impl App {
         out
     }
 
+    /// A mouse button is held on a control (pressed, not yet released):
+    /// panels can leave costly follow-up work for the release.
+    pub fn pressing(&self) -> bool {
+        self.pressed.is_some() || self.custom_pressed.is_some()
+    }
+
     /// The OS took the drag over: forget the press (no release follows).
     pub fn end_press(&mut self) {
         self.dragging = false;

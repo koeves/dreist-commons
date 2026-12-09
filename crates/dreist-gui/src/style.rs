@@ -52,10 +52,19 @@ pub enum VAlign {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Text shortening ([re:68b6a0]): the style's `enumTextShortenAlgorithm`
+/// (none 0, lessUsed 1, middle 2, end 3) plus `Ellipsis` for Dreist's own
+/// table cells.
 pub enum Shorten {
     None,
-    End,
+    /// Drop the less used letters (vowels first) until the text fits.
+    LessUsed,
+    /// Keep both ends, "..." in the middle.
     Middle,
+    /// Drop letters from the end, no "...", down to one letter.
+    End,
+    /// Drop letters from the end and add "...".
+    Ellipsis,
 }
 
 /// Defaults of the base attributes ([re:743e63]).
@@ -228,8 +237,9 @@ impl StyleSheet {
 
     pub fn shorten(&self, style: &str) -> Shorten {
         match self.raw(style, "enumTextShortenAlgorithm").or_else(|| self.raw(style, "enumShortenAlgorithn")).map(str::trim) {
-            Some("end" | "1") => Shorten::End,
+            Some("lessUsed" | "1") => Shorten::LessUsed,
             Some("middle" | "2") => Shorten::Middle,
+            Some("end" | "3") => Shorten::End,
             _ => Shorten::None,
         }
     }

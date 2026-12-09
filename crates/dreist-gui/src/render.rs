@@ -1375,11 +1375,23 @@ impl<'s> Renderer<'s> {
     /// needs, with the selection behind it and the caret as a 1 px line.
     fn edit_text(&self, p: &mut Painter, c: &Ctrl) {
         let (font, x0, w) = edit_layout(self.styles, c);
+        // `optEditInPlace` (a control attribute, opt-in): the text keeps the
+        // control's own colour and, when it fits and the style centres it,
+        // its centred place.
+        let in_place = c.attr_bool("optEditInPlace", false);
+        let st = self.style(c);
+        let ink = if in_place { self.styles.colour(st, "colText", Colour::BLACK) } else { Colour::BLACK };
         let h = c.rect.h as f32;
         let chars = c.text.chars().count();
         let pos = |name: &str| c.attr(name).and_then(|v| v.parse::<usize>().ok()).unwrap_or(chars).min(chars);
         let (caret, anchor) = (pos(crate::edit::CARET), pos(crate::edit::ANCHOR));
-        let scroll = edit_scroll(p.fonts, &font, &c.text, caret, w);
+        let mut scroll = edit_scroll(p.fonts, &font, &c.text, caret, w);
+        if in_place && self.styles.raw(st, "enumTextHorizontalAlign").is_some_and(|a| a.trim() == "center") {
+            let tw = p.text_width(&font, &c.text, 0.0);
+            if tw < w {
+                scroll = -((w - tw) * 0.5).floor();
+            }
+        }
         let mut x_of = |n: usize| x0 + p.text_width(&font, &c.text.chars().take(n).collect::<String>(), 0.0) - scroll;
         let (xc, xa) = (x_of(caret), x_of(anchor));
         let line = p.fonts.measure(&font, "Ag").1.min(h - 2.0).max(1.0);
@@ -1388,8 +1400,8 @@ impl<'s> Renderer<'s> {
         if caret != anchor {
             p.fill_rect(RectF::new(xc.min(xa), y, (xc - xa).abs(), line), std_col("StandardControlHighlight").with_alpha(0.35));
         }
-        p.text(RectF::new(x0 - scroll, 0.0, w + scroll, h), &c.text, Colour::BLACK, &font, crate::style::HAlign::Left, crate::style::VAlign::Center);
-        p.fill_rect(RectF::new(xc.floor(), y, 1.0, line), Colour::BLACK);
+        p.text(RectF::new(x0 - scroll, 0.0, w + scroll.abs(), h), &c.text, ink, &font, crate::style::HAlign::Left, crate::style::VAlign::Center);
+        p.fill_rect(RectF::new(xc.floor(), y, 1.0, line), ink);
         p.pop_clip(prev);
     }
 
@@ -1398,9 +1410,11 @@ impl<'s> Renderer<'s> {
     fn label(&self, p: &mut Painter, c: &Ctrl) {
         self.default_fill(p, c, "colFill", "colBorder", false);
         if c.attr("editing") == Some("true") {
-            let b = Self::bounds(c);
-            p.fill_rect(b, Colour::WHITE);
-            p.stroke_rect(b.inset(0.5), std_col("StandardControlHighlight"), 1.0);
+            if !c.attr_bool("optEditInPlace", false) {
+                let b = Self::bounds(c);
+                p.fill_rect(b, Colour::WHITE);
+                p.stroke_rect(b.inset(0.5), std_col("StandardControlHighlight"), 1.0);
+            }
             self.edit_text(p, c);
             return;
         }
@@ -2762,7 +2776,7 @@ impl<'s> Renderer<'s> {
         xs.push(b.w);
         let cell = |p: &mut Painter, i: usize, y: f32, h: f32, t: &str, colour: Colour| {
             let r = RectF::new(xs[i] + 3.0, y, (xs[i + 1] - xs[i] - 6.0).max(0.0), h);
-            let t = p.fonts.shorten(&font, t, r.w, Shorten::End);
+            let t = p.fonts.shorten(&font, t, r.w, Shorten::Ellipsis);
             p.text(r, &t, colour, &font, HAlign::Left, VAlign::Center);
         };
         let col_div = col("colColumnDivider");
