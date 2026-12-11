@@ -52,6 +52,31 @@ fn grid(item: &str) -> Option<Grid> {
     Some(Grid { cols, rows, colours })
 }
 
+/// Leading marker of a pattern picture item ([re:7b2e94], the pattern
+/// templates of an Insert menu): the rest is one `1` (on) or `0` (off)
+/// per step. The item shows only the picture.
+pub const PATTERN: char = '\u{4}';
+/// A step's box: one every 10 px, 11 × 8, on steps filled 7 × 4 inside.
+const STEP_PITCH: f32 = 10.0;
+const STEP_W: f32 = 11.0;
+const STEP_H: f32 = 8.0;
+
+/// A pattern picture item of `steps`.
+pub fn pattern_item(steps: &[bool]) -> String {
+    std::iter::once(PATTERN).chain(steps.iter().map(|&on| if on { '1' } else { '0' })).collect()
+}
+
+/// The steps of a pattern picture item, if it is one.
+pub fn pattern_steps(item: &str) -> Option<Vec<bool>> {
+    let rest = item.strip_prefix(DISABLED).unwrap_or(item).strip_prefix(PATTERN)?;
+    Some(rest.chars().map(|c| c == '1').collect())
+}
+
+/// The picture's width ([re:7b2e94]: 11 per step).
+fn picture_w(item: &str) -> f32 {
+    pattern_steps(item).map_or(0.0, |s| s.len() as f32 * STEP_W)
+}
+
 /// The value of a slider item, if it is one.
 pub fn slider_value(item: &str) -> Option<f32> {
     item.strip_prefix(SLIDER).and_then(|v| v.parse().ok())
@@ -142,7 +167,7 @@ impl Menu {
     /// Left of the text column ([re:9f38a4]: icon at x = 2,
     /// text at icon width + 2).
     fn text_x(&self) -> f32 {
-        if self.has_checks() { CHECK_W + 2.0 } else { 2.0 }
+        icon_w(&self.items, self.has_checks()) + 2.0
     }
 
     pub fn item_at(&self, x: f32, y: f32) -> Option<usize> {
@@ -254,6 +279,20 @@ impl Menu {
                 let (ix, iy) = (self.x + 2.0 + ((CHECK_W - 8.0) / 2.0).floor(), y + ((ITEM_H - 8.0) / 2.0).floor());
                 p.fill_rect(RectF::new(ix, iy, 8.0, 8.0), text);
             }
+            if let Some(steps) = pattern_steps(item) {
+                // [re:7b2e94]: the boxes in the border colour, on steps
+                // filled inside; vertically centred in the icon column.
+                let c = crate::colour::standard("StandardControlBorder");
+                let (ix, iy) = (self.x + 2.0, y + ((ITEM_H - STEP_H) / 2.0).floor());
+                for (k, on) in steps.iter().enumerate() {
+                    let bx = ix + k as f32 * STEP_PITCH;
+                    p.stroke_rect(RectF::new(bx, iy, STEP_W, STEP_H).inset(0.5), c, 1.0);
+                    if *on {
+                        p.fill_rect(RectF::new(bx + 2.0, iy + 2.0, 7.0, 4.0), c);
+                    }
+                }
+                continue;
+            }
             let tw = (sub_x - tx - 2.0).max(0.0);
             // Text colour: alpha 0x80 when disabled.
             let tc = if is_disabled(item) { text.with_alpha(text.f_alpha() * 128.0 / 255.0) } else { text };
@@ -285,13 +324,22 @@ pub fn menu_width(styles: &StyleSheet, fonts: &mut crate::text::Fonts, items: &[
                 SLIDER_W
             } else if s.is_empty() {
                 0.0
+            } else if pattern_steps(s).is_some() {
+                // No text: the column's 10.
+                10.0
             } else {
                 fonts.measure(&font, label(s)).0 + 10.0
             }
         })
         .fold(0.0, f32::max);
     let sub = if items.iter().any(|s| is_sub(s)) { SUB_W + 4.0 } else { 0.0 };
-    (if checks { CHECK_W } else { 0.0 } + text + sub + 2.0).max(min)
+    (icon_w(items, checks) + text + sub + 2.0).max(min)
+}
+
+/// The icon column: the widest picture, or 20 for check items
+/// ([re:9f38a4]: the widest icon).
+fn icon_w(items: &[String], checks: bool) -> f32 {
+    items.iter().map(|i| picture_w(i)).fold(if checks { CHECK_W } else { 0.0 }, f32::max)
 }
 
 fn mix(a: Colour, b: Colour, t: f32) -> Colour {
@@ -302,6 +350,42 @@ fn mix(a: Colour, b: Colour, t: f32) -> Colour {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [re:7b2e94]: a pattern picture item is its step boxes only: 11 per
+    /// step in the icon column (+ 2), the text column's 10, boxes every
+    /// 10 px stroked in the border colour, on steps filled 7 × 4 inside.
+    #[test]
+    fn pattern_pictures() {
+        let steps = [true, false, false, true];
+        let item = pattern_item(&steps);
+        assert_eq!(pattern_steps(&item).as_deref(), Some(&steps[..]));
+        assert_eq!(pattern_steps("Sine"), None);
+        let styles = StyleSheet::new();
+        let mut fonts = crate::text::Fonts::new(std::path::Path::new("/nonexistent"));
+        let items = vec![item.clone(), pattern_item(&[true; 2])];
+        let w = menu_width(&styles, &mut fonts, &items, None, 0.0);
+        assert_eq!(w, 44.0 + 10.0 + 2.0);
+        let m = Menu { anchor: vec![], items, checked: None, x: 0.0, y: 0.0, w, hover: None, attached: false };
+        assert_eq!(m.item_at(20.0, 10.0), Some(0));
+        let mut pm = tiny_skia::Pixmap::new(w as u32, 40).unwrap();
+        let mut p = Painter::new(&mut pm, &mut fonts, 1.0);
+        m.draw(&styles, &mut p);
+        drop(p);
+        let px = |x: u32, y: u32| {
+            let c = pm.pixel(x, y).unwrap().demultiply();
+            (c.red(), c.green(), c.blue())
+        };
+        let b = crate::colour::standard("StandardControlBorder");
+        let border = (b.r, b.g, b.b);
+        let fill = styles.colour(MENU_STYLE, "colFill", Colour::WHITE);
+        let fill = (fill.r, fill.g, fill.b);
+        // Row 0's boxes at (2, 6): frames, step 0 on, step 1 off.
+        assert_eq!(px(2, 8), border, "step 0's left edge");
+        assert_eq!(px(5, 9), border, "step 0 filled");
+        assert_eq!(px(15, 9), fill, "step 1 empty");
+        assert_eq!(px(12, 6), border, "step 1's top edge");
+        assert_eq!(px(35, 9), border, "step 3 filled");
+    }
 
     #[test]
     fn colour_grid_cells() {
