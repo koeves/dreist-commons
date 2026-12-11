@@ -125,7 +125,7 @@ fn label(item: &str) -> &str {
     t.trim_end().strip_suffix('▸').map(str::trim_end).unwrap_or(t)
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Menu {
     /// Path of the control that opened the menu.
     pub anchor: Vec<usize>,
@@ -365,7 +365,7 @@ mod tests {
         let items = vec![item.clone(), pattern_item(&[true; 2])];
         let w = menu_width(&styles, &mut fonts, &items, None, 0.0);
         assert_eq!(w, 44.0 + 10.0 + 2.0);
-        let m = Menu { anchor: vec![], items, checked: None, x: 0.0, y: 0.0, w, hover: None, attached: false };
+        let m = Menu { items, w, ..Menu::default() };
         assert_eq!(m.item_at(20.0, 10.0), Some(0));
         let mut pm = tiny_skia::Pixmap::new(w as u32, 40).unwrap();
         let mut p = Painter::new(&mut pm, &mut fonts, 1.0);
