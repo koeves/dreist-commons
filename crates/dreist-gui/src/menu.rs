@@ -58,7 +58,7 @@ pub fn slider_value(item: &str) -> Option<f32> {
 }
 /// Row height ([re:5bef62]: every row is at
 /// least 20 px; text rows take max(font height, 20)).
-const ITEM_H: f32 = 20.0;
+pub const ITEM_H: f32 = 20.0;
 /// Check item icon column ([re:cbc42a]
 /// [re:02414f]: 20 × 20).
 const CHECK_W: f32 = 20.0;
@@ -84,7 +84,7 @@ fn is_disabled(item: &str) -> bool {
 }
 
 /// A sub menu item (the editors end its text with "▸").
-fn is_sub(item: &str) -> bool {
+pub fn is_sub(item: &str) -> bool {
     item.trim_end().ends_with('▸')
 }
 
@@ -114,9 +114,33 @@ pub struct Menu {
     /// Attached menu (menus of popup buttons): only the bottom
     /// corners are rounded; popup menus round all four.
     pub attached: bool,
+    /// The menus this one cascades from, outermost first ([re:4c1d6e]),
+    /// each lit on the item whose sub menu is open. Empty for a menu
+    /// opened by a control.
+    pub parents: Vec<Menu>,
 }
 
 impl Menu {
+    /// How deep this menu cascades: 0 for a menu opened by a control.
+    pub fn level(&self) -> usize {
+        self.parents.len()
+    }
+
+    /// The rectangle of this menu and the menus it cascades from.
+    pub fn bounds(&self) -> RectF {
+        let r = RectF::new(self.x, self.y, self.w, self.height());
+        self.parents.iter().fold(r, |a, m| {
+            let (x0, y0) = (a.x.min(m.x), a.y.min(m.y));
+            let (x1, y1) = ((a.x + a.w).max(m.x + m.w), (a.y + a.h).max(m.y + m.height()));
+            RectF::new(x0, y0, x1 - x0, y1 - y0)
+        })
+    }
+
+    /// Whether item `i` opens a sub menu.
+    pub fn opens_sub(&self, i: usize) -> bool {
+        self.items.get(i).is_some_and(|t| is_sub(t))
+    }
+
     pub fn height(&self) -> f32 {
         if let Some(g) = self.grid() {
             return (g.rows as f32 * PITCH + 2.0).max(ITEM_H);
@@ -176,6 +200,9 @@ impl Menu {
     /// sub menu indicator [re:c0278b], [re:606f7b]
     /// [re:5d7174], [re:5954a7].
     pub fn draw(&self, styles: &StyleSheet, p: &mut Painter) {
+        for m in &self.parents {
+            m.draw(styles, p);
+        }
         let fill = styles.colour(MENU_STYLE, "colFill", Colour::WHITE);
         let border = styles.colour(MENU_STYLE, "colBorder", Colour::BLACK);
         let hl = styles.colour(MENU_STYLE, "colAltFill", Colour::rgba(0, 228, 161, 255));
@@ -294,6 +321,35 @@ pub fn menu_width(styles: &StyleSheet, fonts: &mut crate::text::Fonts, items: &[
     (if checks { CHECK_W } else { 0.0 } + text + sub + 2.0).max(min)
 }
 
+/// What an application keeps for each open level of a menu with sub
+/// menus ([re:4c1d6e]): the item actions of a menu go to its sub menu's
+/// state when the sub menu opens, and come back for a pick in a menu the
+/// sub menu cascades from.
+#[derive(Clone, Debug)]
+pub struct Cascade<T>(Vec<Option<T>>);
+
+impl<T> Default for Cascade<T> {
+    fn default() -> Self {
+        Cascade(Vec::new())
+    }
+}
+
+impl<T: Clone> Cascade<T> {
+    /// The state for the menu of the pick just reported: `current` (the
+    /// innermost menu's) or, for a pick in a menu a sub menu cascades from,
+    /// the state kept for that menu (none when another part of the
+    /// application opened that menu). It is kept for the sub menu the pick
+    /// may open.
+    pub fn pick(&mut self, app: &crate::app::App, current: Option<T>) -> Option<T> {
+        let (level, deepest) = app.menu_picked();
+        let s = if level < deepest { self.0.get(level).cloned().flatten() } else { current };
+        self.0.truncate(level);
+        self.0.resize(level, None);
+        self.0.push(s.clone());
+        s
+    }
+}
+
 fn mix(a: Colour, b: Colour, t: f32) -> Colour {
     let l = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round().clamp(0.0, 255.0) as u8;
     Colour::rgba(l(a.r, b.r), l(a.g, b.g), l(a.b, b.b), l(a.a, b.a))
@@ -308,7 +364,7 @@ mod tests {
         let mut colours = vec![None];
         colours.extend((1..64).map(|i| Some(Colour::rgba(i * 4, 0, 0, 255))));
         let item = colour_grid(&colours, 8);
-        let m = Menu { anchor: vec![], items: vec![item], checked: None, x: 100.0, y: 50.0, w: 122.0, hover: None, attached: false };
+        let m = Menu { anchor: vec![], items: vec![item], checked: None, x: 100.0, y: 50.0, w: 122.0, hover: None, attached: false, parents: Vec::new() };
         // 8 rows of 14 px + 2.
         assert_eq!(m.height(), 114.0);
         // Cell 0 at (x + 4, y + 2), 12 × 12, every 14 px.

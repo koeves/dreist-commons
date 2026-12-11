@@ -182,8 +182,17 @@ pub struct App {
     /// The left button is down (after the ctrl-click remap).
     left_held: bool,
     /// [`App::v2_controls`]: the item of the open menu the held left
-    /// press went down on ([re:9c68e5]).
-    menu_press: Option<usize>,
+    /// press went down on ([re:9c68e5]), as (menu level, item).
+    menu_press: Option<(usize, usize)>,
+    /// The sub menu item of the open menu whose pick was just reported:
+    /// the next menu opened cascades from it ([re:4c1d6e]).
+    cascade: Option<usize>,
+    /// The level of the menu the last reported pick came from, and the
+    /// level of the menu the application opened last (the one its menu
+    /// state is for).
+    picked_level: (usize, usize),
+    /// The level of the menu the application opened last.
+    opened_level: usize,
     /// [`App::v2_controls`]: the open menu appeared during the held left
     /// press that started here (a popup button opens on the press,
     /// [re:e72b4d]): releasing over an item after dragging picks it.
@@ -293,6 +302,9 @@ impl App {
             menu_slider: None,
             left_held: false,
             menu_press: None,
+            cascade: None,
+            picked_level: (0, 0),
+            opened_level: 0,
             menu_drag_from: None,
             folds: Vec::new(),
             resize_request: false,
@@ -535,15 +547,107 @@ impl App {
     /// A menu below `under` (window coordinates), at least as wide.
     fn open_menu_in(&mut self, anchor: &[usize], items: Vec<String>, checked: Option<usize>, under: Rect) {
         self.hide_tooltip();
+        if let (Some(i), Some(parent)) = (self.cascade.take(), self.menu.take()) {
+            return self.open_cascade(parent, i, anchor, items, checked);
+        }
         let (ax, ay, aw, ah) = (under.x, under.y, under.w, under.h);
         let w = crate::menu::menu_width(&self.skin.styles, &mut self.fonts, &items, checked, aw as f32);
         let attached = self.ctrl(anchor).is_some_and(|c| c.class == "CtrlPopupButton");
-        let mut m = crate::menu::Menu { anchor: anchor.to_vec(), items, checked, x: ax as f32, y: (ay + ah) as f32, w, hover: None, attached };
+        let mut m = crate::menu::Menu { anchor: anchor.to_vec(), items, checked, x: ax as f32, y: (ay + ah) as f32, w, hover: None, attached, parents: Vec::new() };
+        self.opened_level = 0;
         (m.x, m.y) = menu_origin((m.x, m.y), (m.w, m.height()), (self.root.rect.w as f32, self.root.rect.h as f32));
         self.menu = Some(m);
         self.pressed = None;
         self.menu_press = None;
         self.menu_drag_from = (self.v2_controls && self.left_held).then_some(self.press_at);
+    }
+
+    /// [re:4c1d6e]: a sub menu opens beside the item of `parent` that opened
+    /// it, its top 4 px above the item's, overlapping the parent by 2 px; on
+    /// the left when it would leave the window or the parent already opened
+    /// to the left of its own parent; then moved in to fit the window.
+    fn open_cascade(&mut self, mut parent: crate::menu::Menu, i: usize, anchor: &[usize], items: Vec<String>, checked: Option<usize>) {
+        let w = crate::menu::menu_width(&self.skin.styles, &mut self.fonts, &items, checked, 0.0);
+        let (rw, rh) = (self.root.rect.w as f32, self.root.rect.h as f32);
+        let left = parent.parents.last().is_some_and(|g| parent.x < g.x);
+        let mut x = parent.x + parent.w - 2.0;
+        if left || x + w > rw {
+            x = parent.x + 2.0 - w;
+        }
+        let y = parent.y + i as f32 * crate::menu::ITEM_H - 4.0;
+        let mut parents = std::mem::take(&mut parent.parents);
+        parent.hover = Some(i);
+        parents.push(parent);
+        let mut m = crate::menu::Menu { anchor: anchor.to_vec(), items, checked, x, y, w, hover: None, attached: false, parents };
+        self.opened_level = m.level();
+        (m.x, m.y) = menu_origin((m.x.max(0.0), m.y.max(0.0)), (m.w, m.height()), (rw, rh));
+        self.menu = Some(m);
+        self.menu_press = None;
+    }
+
+    /// Reports the pick of item `i` of the open menu at `level`; a sub menu
+    /// item keeps the menus open for the sub menu the application opens.
+    fn menu_pick(&mut self, level: usize, i: usize) -> Vec<UiEvent> {
+        let Some(m) = self.menu.as_ref() else { return Vec::new() };
+        let m = if level < m.level() { &m.parents[level] } else { m };
+        let anchor = m.anchor.clone();
+        let sub = m.opens_sub(i);
+        let name = self.ctrl(&anchor).map(|c| c.name.clone()).unwrap_or_default();
+        self.picked_level = (level, self.opened_level);
+        if sub {
+            self.close_menus_after(level);
+            if let Some(m) = self.menu.as_mut() {
+                m.hover = Some(i);
+            }
+            self.cascade = Some(i);
+        } else {
+            self.menu = None;
+        }
+        vec![UiEvent::MenuSelected { anchor, name, index: i }]
+    }
+
+    /// Closes the menus that cascade from the one at `level`.
+    fn close_menus_after(&mut self, level: usize) {
+        let Some(m) = self.menu.as_mut() else { return };
+        if level >= m.level() {
+            return;
+        }
+        let mut ps = std::mem::take(&mut m.parents);
+        ps.truncate(level + 1);
+        let mut top = ps.pop().expect("level");
+        top.parents = ps;
+        self.menu = Some(top);
+    }
+
+    /// The open menu level under (x, y) and its item there, innermost first.
+    fn menu_level_at(&self, x: f32, y: f32) -> Option<(usize, Option<usize>)> {
+        let m = self.menu.as_ref()?;
+        if m.contains(x, y) {
+            return Some((m.level(), m.item_at(x, y)));
+        }
+        (0..m.level()).rev().find(|&l| m.parents[l].contains(x, y)).map(|l| (l, m.parents[l].item_at(x, y)))
+    }
+
+    /// The level of the menu whose item the last [`UiEvent::MenuSelected`]
+    /// picked (0 for a menu opened by a control, 1 for its sub menu, ...).
+    pub fn menu_picked_level(&self) -> usize {
+        self.picked_level.0
+    }
+
+    /// The level of the last pick and the level of the menu the
+    /// application opened last (a pick in a menu a sub menu cascades from
+    /// has the smaller level), see [`crate::menu::Cascade`].
+    pub fn menu_picked(&self) -> (usize, usize) {
+        self.picked_level
+    }
+
+    /// The level the next opened menu gets: beside the sub menu item just
+    /// picked, else 0.
+    pub fn menu_opening_level(&self) -> usize {
+        match (&self.menu, self.cascade) {
+            (Some(m), Some(_)) => m.level() + 1,
+            _ => 0,
+        }
     }
 
     /// The modifier keys changed without a pointer move: the transmod
@@ -607,6 +711,35 @@ impl App {
         out
     }
 
+    /// [re:4c1d6e]: the item under the pointer becomes the target; a menu
+    /// cascading from another item closes, and a sub menu item opens its
+    /// sub menu at once. Over the item whose sub menu is open, or outside
+    /// the menus, the menus stay.
+    fn menu_hover(&mut self, x: f32, y: f32) -> Vec<UiEvent> {
+        let Some((level, h)) = self.menu_level_at(x, y) else {
+            if let Some(m) = self.menu.as_mut() {
+                m.hover = None;
+            }
+            return Vec::new();
+        };
+        let Some(m) = self.menu.as_mut() else { return Vec::new() };
+        // A menu with a sub menu open keeps it over its opener and over
+        // what is no item there (dividers, disabled items).
+        if level < m.level() && (h.is_none() || m.parents[level].hover == h) {
+            return Vec::new();
+        }
+        let changed = level < m.level() || m.hover != h;
+        let at = if level < m.level() { &m.parents[level] } else { &*m };
+        if let Some(i) = h.filter(|&i| changed && at.opens_sub(i)) {
+            return self.menu_pick(level, i);
+        }
+        self.close_menus_after(level);
+        if let Some(m) = self.menu.as_mut() {
+            m.hover = h;
+        }
+        Vec::new()
+    }
+
     fn mouse_move_events(&mut self, x: f32, y: f32) -> Vec<UiEvent> {
         self.mouse = (x, y);
         self.clear_wheel_part();
@@ -624,11 +757,10 @@ impl App {
             }
             return out;
         }
-        if let Some(m) = &mut self.menu {
-            let h = m.item_at(x, y);
-            // Only the menu repaints (see `render_frame_with`).
-            m.hover = h;
-            return out;
+        if self.menu.is_some() {
+            // Only the menus repaint (see `render_frame_with`).
+            self.cascade = None;
+            return self.menu_hover(x, y);
         }
         if let Some((path, start)) = self.split_drag.clone() {
             return self.split_move(&path, start, x, y, false);
@@ -1100,6 +1232,7 @@ impl App {
     /// Escape: an open menu closes ([re:f3a7e2]; the same in both
     /// originals). Returns whether one was open.
     pub fn escape(&mut self) -> bool {
+        self.cascade = None;
         if self.menu.take().is_none() {
             return false;
         }
@@ -1455,6 +1588,17 @@ impl App {
             self.dragging = false;
             self.drag_left = false;
         }
+        self.cascade = None;
+        // A press in a menu a sub menu cascades from: on the sub menu's
+        // item nothing, elsewhere the sub menus close first.
+        if let Some((level, item)) = self.menu_level_at(x, y) {
+            if let Some(m) = self.menu.as_ref().filter(|m| level < m.level()) {
+                if item.is_some() && m.parents[level].hover == item {
+                    return Vec::new();
+                }
+                self.close_menus_after(level);
+            }
+        }
         if let Some(mut m) = self.menu.take() {
             if let Some((i, v)) = m.item_at(x, y).and_then(|i| m.slider_at(i, x).map(|v| (i, v))) {
                 m.items[i] = crate::menu::slider_item(v);
@@ -1464,22 +1608,21 @@ impl App {
                 return vec![UiEvent::MenuSlider { anchor, index: i, value: v }];
             }
             self.menu_drag_from = None;
-            if let Some(i) = m.item_at(x, y) {
-                // [re:9c68e5]: second-generation items are picked by the
-                // release over the item pressed.
-                if self.v2_controls {
-                    self.menu_press = (button == MouseButton::Left).then_some(i);
-                    self.menu = Some(m);
-                    return Vec::new();
-                }
-                let name = self.ctrl(&m.anchor).map(|c| c.name.clone()).unwrap_or_default();
-                return vec![UiEvent::MenuSelected { anchor: m.anchor, name, index: i }];
-            }
             self.menu_press = None;
-            if m.contains(x, y) {
-                self.menu = Some(m);
+            self.menu = Some(m);
+            // A press outside every open menu closes them.
+            let Some((level, item)) = self.menu_level_at(x, y) else {
+                self.menu = None;
+                return Vec::new();
+            };
+            let Some(i) = item else { return Vec::new() };
+            // [re:9c68e5]: second-generation items are picked by the
+            // release over the item pressed.
+            if self.v2_controls {
+                self.menu_press = (button == MouseButton::Left).then_some((level, i));
+                return Vec::new();
             }
-            return Vec::new();
+            return self.menu_pick(level, i);
         }
         let hit = self.hit(x, y);
         // A press on a scroll container bar's track pages; the thumb drags.
@@ -1893,15 +2036,22 @@ impl App {
             return None;
         }
         let (x, y) = self.mouse;
+        let (level, i) = self.menu_level_at(x, y)?;
+        let i = i?;
         let m = self.menu.as_ref()?;
-        let i = m.item_at(x, y).filter(|&i| m.slider_at(i, x).is_none())?;
-        let dragged = from.is_some_and(|(px, py)| (x - px).hypot(y - py) >= DRAG_THRESHOLD);
-        if pressed_on != Some(i) && !dragged {
+        if level == m.level() && m.slider_at(i, x).is_some() {
             return None;
         }
-        let m = self.menu.take()?;
-        let name = self.ctrl(&m.anchor).map(|c| c.name.clone()).unwrap_or_default();
-        Some(UiEvent::MenuSelected { anchor: m.anchor, name, index: i })
+        // The item whose sub menu is open picks nothing.
+        if level < m.level() && m.parents[level].hover == Some(i) {
+            return None;
+        }
+        let dragged = from.is_some_and(|(px, py)| (x - px).hypot(y - py) >= DRAG_THRESHOLD);
+        if pressed_on != Some((level, i)) && !dragged {
+            return None;
+        }
+        self.cascade = None;
+        self.menu_pick(level, i).pop()
     }
 
     fn mouse_up_events(&mut self, button: MouseButton) -> Vec<UiEvent> {
@@ -2290,7 +2440,8 @@ impl App {
 
 /// What an open menu covers (its shadow included), root coordinates.
 fn menu_damage_rect(m: &crate::menu::Menu) -> crate::ctrl::Rect {
-    crate::ctrl::Rect::new(m.x.floor() as i32 - 8, m.y.floor() as i32 - 8, m.w.ceil() as i32 + 16, m.height().ceil() as i32 + 16)
+    let b = m.bounds();
+    crate::ctrl::Rect::new(b.x.floor() as i32 - 8, b.y.floor() as i32 - 8, (b.x + b.w).ceil() as i32 - b.x.floor() as i32 + 16, (b.y + b.h).ceil() as i32 - b.y.floor() as i32 + 16)
 }
 
 /// The drawable state of a control tree ([`App::marks`]).
@@ -2952,6 +3103,115 @@ mod tests {
         let m = app.menu.as_ref().unwrap();
         assert!(m.x + m.w <= 400.0 && m.y + m.height() <= 400.0, "{} {} {}", m.x, m.y, m.w);
         assert_eq!((m.x, m.y), menu_origin((395.0, 395.0), (m.w, m.height()), (400.0, 400.0)));
+    }
+
+    /// [re:4c1d6e]: a sub menu item opens its sub menu beside it as soon as
+    /// the pointer is over it; moving over another item of the parent
+    /// closes it, over the opener keeps it; picks report their level.
+    #[test]
+    fn sub_menus_cascade_beside_their_item() {
+        let picked = |ev: &[UiEvent]| ev.iter().find_map(|e| if let UiEvent::MenuSelected { index, .. } = e { Some(*index) } else { None });
+        let mut app = v2_app(vec![v2_ctrl("CtrlPanel", "Grid", crate::ctrl::Rect::new(0, 0, 400, 400), 0.0)]);
+        let row = |m: &crate::menu::Menu, i: usize| (m.x + 10.0, m.y + 20.0 * i as f32 + 10.0);
+        let top = || vec!["Cut".to_string(), String::new(), "Insert ▸".into(), "Colour ▸".into(), "Clear".into()];
+        let sub = || vec!["A".to_string(), "B".into(), "C".into()];
+        app.mouse_move(50.0, 50.0);
+        app.open_menu(&[0], top(), None);
+        let root = app.menu.clone().unwrap();
+        assert_eq!((root.level(), app.menu_opening_level()), (0, 0));
+        // Over "Insert ▸": its pick is reported at once, the menus stay
+        // open and the next menu opens beside the item.
+        let (x, y) = row(&root, 2);
+        assert_eq!(picked(&app.mouse_move(x, y)), Some(2));
+        assert_eq!((app.menu_picked_level(), app.menu_opening_level()), (0, 1));
+        app.open_menu(&[0], sub(), None);
+        let m = app.menu.clone().unwrap();
+        assert_eq!(m.level(), 1);
+        assert_eq!((m.x, m.y), (root.x + root.w - 2.0, root.y + 40.0 - 4.0));
+        assert_eq!(m.parents[0].hover, Some(2), "the opener stays lit");
+        // Over the opener and the divider: the sub menu stays.
+        assert!(app.mouse_move(x + 5.0, y).is_empty());
+        let (dx, dy) = row(&root, 1);
+        assert!(app.mouse_move(dx, dy).is_empty());
+        assert_eq!(app.menu.as_ref().unwrap().level(), 1);
+        // A pick in the sub menu reports level 1 and closes all.
+        let (sx, sy) = row(&m, 1);
+        app.mouse_move(sx, sy);
+        app.mouse_down(MouseButton::Left);
+        assert_eq!(picked(&app.mouse_up(MouseButton::Left)), Some(1));
+        assert_eq!(app.menu_picked_level(), 1);
+        assert!(app.menu.is_none());
+        // Back in the parent: another sub menu item replaces the sub menu,
+        // a plain item closes it and is picked from level 0.
+        app.mouse_move(50.0, 50.0);
+        app.open_menu(&[0], top(), None);
+        app.mouse_move(x, y);
+        app.open_menu(&[0], sub(), None);
+        let (cx, cy) = row(&root, 3);
+        assert_eq!(picked(&app.mouse_move(cx, cy)), Some(3));
+        assert_eq!(app.menu_picked(), (0, 1), "picked in the parent of the open sub menu");
+        assert_eq!(app.menu.as_ref().unwrap().level(), 0, "Insert's sub menu closed");
+        app.open_menu(&[0], sub(), None);
+        assert_eq!(app.menu.as_ref().unwrap().parents[0].hover, Some(3));
+        let (px, py) = row(&root, 4);
+        assert!(app.mouse_move(px, py).is_empty());
+        assert_eq!(app.menu.as_ref().unwrap().level(), 0);
+        app.mouse_down(MouseButton::Left);
+        assert_eq!(picked(&app.mouse_up(MouseButton::Left)), Some(4));
+        assert_eq!(app.menu_picked(), (0, 1), "the application's state is the sub menu's");
+        // Nothing opened for a sub menu item: the next menu opens anew.
+        app.open_menu(&[0], top(), None);
+        app.mouse_move(x, y);
+        app.mouse_move(px, py);
+        assert_eq!(app.menu_opening_level(), 0);
+    }
+
+    /// [re:4c1d6e]: an application's per-level menu state. A pick in a
+    /// parent gets the parent's state back; a part of the application
+    /// whose menu opened as a sub menu of another part's has none there.
+    #[test]
+    fn cascade_keeps_each_level_state() {
+        use crate::menu::Cascade;
+        let mut app = v2_app(vec![v2_ctrl("CtrlPanel", "Grid", crate::ctrl::Rect::new(0, 0, 400, 400), 0.0)]);
+        let row = |m: &crate::menu::Menu, i: usize| (m.x + 10.0, m.y + 20.0 * i as f32 + 10.0);
+        let (mut main, mut sub) = (Cascade::<&str>::default(), Cascade::<&str>::default());
+        app.mouse_move(50.0, 50.0);
+        app.open_menu(&[0], vec!["Options ▸".into(), "Help ▸".into(), "About".into()], None);
+        let root = app.menu.clone().unwrap();
+        let (x, y) = row(&root, 0);
+        app.mouse_move(x, y);
+        assert_eq!(main.pick(&app, Some("main")), Some("main"));
+        // Another part opens the sub menu.
+        app.open_menu(&[0], vec!["A".into(), "B".into()], None);
+        let (x, y) = row(&root, 2);
+        app.mouse_move(x, y);
+        app.mouse_down(MouseButton::Left);
+        app.mouse_up(MouseButton::Left);
+        assert_eq!(sub.pick(&app, Some("sub")), None, "the sub menu's part has no state in the main menu");
+        assert_eq!(main.pick(&app, None), Some("main"));
+    }
+
+    /// [re:4c1d6e]: a sub menu that would leave the window opens on the
+    /// parent's left, and so do the sub menus of a menu that did; then it
+    /// moves up to fit.
+    #[test]
+    fn sub_menus_flip_left_at_the_window_edge() {
+        let mut app = v2_app(vec![v2_ctrl("CtrlPanel", "Grid", crate::ctrl::Rect::new(0, 0, 400, 400), 0.0)]);
+        let open_sub = |app: &mut App, i: usize, items: Vec<String>| {
+            let m = app.menu.clone().unwrap();
+            app.mouse_move(m.x + 10.0, m.y + 20.0 * i as f32 + 10.0);
+            app.open_menu(&[0], items, None);
+            (m, app.menu.clone().unwrap())
+        };
+        let subs = || (0..3).map(|i| format!("Sub {i} ▸")).collect::<Vec<_>>();
+        app.mouse_move(330.0, 300.0);
+        app.open_menu(&[0], subs(), None);
+        let (p, m) = open_sub(&mut app, 2, subs());
+        assert_eq!(m.x, p.x + 2.0 - m.w, "no room on the right");
+        let (p2, m2) = open_sub(&mut app, 0, (0..10).map(|i| format!("Item {i}")).collect());
+        assert_eq!(m2.x, p2.x + 2.0 - m2.w, "follows its parent to the left");
+        assert_eq!(m2.y + m2.height(), 400.0, "moved up to fit");
+        assert!(p.x > p2.x);
     }
 
     /// [re:9c68e5]: second-generation menu items are picked on the
