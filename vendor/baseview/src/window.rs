@@ -102,6 +102,12 @@ impl<'a> Window<'a> {
         self.window.set_mouse_cursor(cursor);
     }
 
+    /// Show an image cursor until the next `set_mouse_cursor` (Windows).
+    #[cfg(target_os = "windows")]
+    pub fn set_image_cursor(&mut self, cursor: crate::ImageCursor) {
+        self.window.set_image_cursor(cursor);
+    }
+
     pub fn has_focus(&mut self) -> bool {
         self.window.has_focus()
     }
