@@ -2,29 +2,29 @@ name: UI regression
 
 # The apps' UI regression suites (dreist-editor and einst-editor
 # ui_regress: the editor driven by pointer and keys, every frame checked
-# against a complete fresh frame) on each app's dev branch, built against
-# this pull request's commons. Runs on pull requests into dev and main once
-# they are ready for review (not on drafts), and by hand.
+# against a complete fresh frame) on each app's branch of the same name, else
+# its dev branch, built against this pull request's commons. Runs on pull requests into dev and main once
+# they are ready for review (not on drafts). No manual runs: those would
+# write the default branch's cache after running an app branch's code.
 on:
   pull_request:
     branches: [dev, main]
     types: [opened, synchronize, reopened, ready_for_review]
-  workflow_dispatch:
 
 permissions:
   contents: read
 
 # A newer push to the same pull request cancels the older run.
 concurrency:
-  group: ui-${{ github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ui-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
   ui:
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    if: ${{ !github.event.pull_request.draft }}
     strategy:
       fail-fast: false
       matrix:
@@ -42,7 +42,7 @@ jobs:
         id: app
         env:
           APP: ${{ matrix.app }}
-          BRANCH: ${{ github.head_ref || github.ref_name }}
+          BRANCH: ${{ github.head_ref }}
         run: |
           ref=dev
           if git ls-remote --exit-code --heads "https://github.com/koeves/$APP.git" "refs/heads/$BRANCH" >/dev/null; then
