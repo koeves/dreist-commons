@@ -36,10 +36,24 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: commons
+      # A commons change that needs a matching app change is tested with the
+      # app's branch of the same name, else with the app's dev.
+      - name: The app branch
+        id: app
+        env:
+          APP: ${{ matrix.app }}
+          BRANCH: ${{ github.head_ref || github.ref_name }}
+        run: |
+          ref=dev
+          if git ls-remote --exit-code --heads "https://github.com/koeves/$APP.git" "refs/heads/$BRANCH" >/dev/null; then
+            ref=$BRANCH
+          fi
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+          echo "Testing koeves/$APP at $ref"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: koeves/${{ matrix.app }}
-          ref: dev
+          ref: ${{ steps.app.outputs.ref }}
           path: app
       - name: The app on this commons
         run: rm -rf app/commons && ln -s ../commons app/commons
