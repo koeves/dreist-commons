@@ -1984,11 +1984,12 @@ impl<'s> Renderer<'s> {
     /// [re:108df2]: the live modulation mark of a transmod slider, drawn
     /// before the handle: a full-width bar floor(hs / 4) tall from the
     /// handle centre at the live position (`modPosition`, else the base
-    /// value), in colModulationPos. Only on a modulated parameter (the
-    /// original draws it on every slider, where an unplayed layer's mark
-    /// sits at 0 over the strip).
+    /// value), in colModulationPos. Only on a modulated parameter or with
+    /// `liveMark` (a parameter whose live value is its value, such as an
+    /// engine's gain): the original draws it on every slider, where an
+    /// unplayed layer's mark sits at 0 over the strip.
     fn transmod_slider_mark(&self, p: &mut Painter, c: &Ctrl, base: f32, hs: f32) {
-        if !c.attr_bool("modulated", false) {
+        if !c.attr_bool("modulated", false) && !c.attr_bool("liveMark", false) {
             return;
         }
         let st = self.style(c);
@@ -2091,12 +2092,15 @@ impl<'s> Renderer<'s> {
                 p.fill_rect(RectF::new(strip.x, y0.min(y1), sw, (y1 - y0).abs()), depth);
             }
         }
-        if modulated {
+        // The live position, also with `liveMark` (no frame then).
+        if modulated || c.attr_bool("liveMark", false) {
             let pos = c.attr("modPosition").and_then(|v| v.trim().parse::<f32>().ok()).unwrap_or(base);
             let nh = (hs * 0.25).floor().max(2.0);
             let nw = (sw * 0.6).round().max(1.0);
             let col = s.colour(st, "colModulationPos", std_col("Red"));
             p.fill_rect(RectF::new(strip.x + sw - nw, yc(pos) - nh * 0.5, nw, nh), col);
+        }
+        if modulated {
             p.stroke_rect(RectF::new(0.5, 0.5, w - 1.0, h - 1.0), depth, 1.0);
         }
         let x1 = w - 1.0;
@@ -3137,6 +3141,11 @@ mod tests {
         assert_eq!(at(17, 85), vec![255, 0, 0]);
         assert_eq!(at(2, 85), vec![255, 0, 0]);
         assert_ne!(at(17, 80), vec![255, 0, 0]);
+        // `liveMark` alone: the same mark.
+        c.set_attr("modulated", "false".into());
+        c.set_attr("liveMark", "true".into());
+        let live = draw(&s, &c);
+        assert_eq!(live[(85 * 20 + 17) * 4..(85 * 20 + 17) * 4 + 3], [255, 0, 0]);
     }
 
     #[test]
@@ -4110,6 +4119,12 @@ mod tests {
         assert!(!yellow(px(&a, 16, 12, 50)) && !yellow(px(&a, 16, 13, 50)), "not on its inner part");
         assert!(!yellow(px(&a, 16, 2, 49)), "not across the main track");
         assert!(!is_white(px(&a, 16, 13, 50)), "no value line without a selected source");
+        // `liveMark`: the notch without the modulated frame.
+        let mut live = ctrl("CtrlTransmodSlider", "T", 16, 100, &[("liveMark", "true")]);
+        live.value = 0.5;
+        let l = draw(&s, &live);
+        assert!(yellow(px(&l, 16, 14, 50)), "the notch");
+        assert_ne!(px(&l, 16, 15, 10), px(&a, 16, 15, 10), "no frame");
         // Base .2, end .7: yc(.7) = 32, the zone on the strip only.
         let a = draw(&s, &ctrl("CtrlTransmodSlider", "T", 16, 100, &[("editingDepth", "true"), ("baseValue", "0.2"), ("modDepth", "0.5")]));
         assert!(is_red(px(&a, 16, 13, 50)), "the zone on the strip");
