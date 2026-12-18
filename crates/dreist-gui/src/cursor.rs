@@ -179,10 +179,11 @@ pub fn apply(c: &Cursor, cursors_dir: &Path) {
     }
 }
 
-/// The X11 cursor standing for `c` (the cursor theme's; the drawn image
-/// cursors map to the nearest theme cursor).
-#[cfg(all(feature = "window", target_os = "linux"))]
-pub fn x11(c: &Cursor) -> baseview::MouseCursor {
+/// The system cursor standing for `c` (Linux: the cursor theme's; the
+/// drawn image cursors map to the nearest one, as they do on Windows when
+/// an image fails to load).
+#[cfg(all(feature = "window", not(target_os = "macos")))]
+pub fn system(c: &Cursor) -> baseview::MouseCursor {
     use baseview::MouseCursor as M;
     match c {
         Cursor::Arrow => M::Default,
@@ -210,10 +211,45 @@ pub fn x11(c: &Cursor) -> baseview::MouseCursor {
     }
 }
 
-/// Elsewhere the window sets the cursor itself (Linux: [`x11`] through the
-/// window; Windows keeps the system arrow).
+/// Elsewhere the window sets the cursor itself (Linux: [`system`];
+/// Windows: [`apply_windows`]).
 #[cfg(not(all(feature = "window", target_os = "macos")))]
 pub fn apply(_c: &Cursor, _cursors_dir: &Path) {}
+
+/// Windows: the image cursors from their PNGs and hot spots, as macOS
+/// shows them (Dreist #245: drags showed no image); the rest as
+/// [`system`] cursors (Dreist #251: the zoom strip edges showed no resize
+/// cursor).
+#[cfg(all(feature = "window", target_os = "windows"))]
+pub fn apply_windows(c: &Cursor, cursors_dir: &Path, window: &mut baseview::Window) {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    thread_local! {
+        static CACHE: RefCell<HashMap<String, Option<baseview::ImageCursor>>> = RefCell::new(HashMap::new());
+    }
+    if let Cursor::Image(name) = c {
+        let img = CACHE.with(|m| {
+            *m.borrow_mut().entry(name.to_string()).or_insert_with(|| {
+                let pm = tiny_skia::Pixmap::load_png(cursors_dir.join(format!("{name}.png"))).ok()?;
+                let rgba: Vec<u8> = pm
+                    .pixels()
+                    .iter()
+                    .flat_map(|p| {
+                        let c = p.demultiply();
+                        [c.red(), c.green(), c.blue(), c.alpha()]
+                    })
+                    .collect();
+                let (hx, hy) = hotspot(cursors_dir, name);
+                baseview::ImageCursor::from_rgba(pm.width(), pm.height(), &rgba, (hx.max(0) as u32, hy.max(0) as u32))
+            })
+        });
+        if let Some(img) = img {
+            window.set_image_cursor(img);
+            return;
+        }
+    }
+    window.set_mouse_cursor(system(c));
+}
 
 #[cfg(test)]
 mod tests {
