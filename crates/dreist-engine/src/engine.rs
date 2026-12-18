@@ -1372,6 +1372,7 @@ impl Dreist {
             (true, true) if self.playing => {
                 if let Some(p) = ppq {
                     if (p - self.ppq).abs() > 1e-6 {
+                        self.host_loop_wrap(p);
                         self.ppq = p;
                     }
                 }
@@ -1379,6 +1380,28 @@ impl Dreist {
             _ => {}
         }
         self.host_playing = playing;
+    }
+
+    /// A host jump back by the loop length is the host loop going round:
+    /// each engine's step window carries on from the loop start, so a step
+    /// at the loop start plays when the host ended its last block at the
+    /// loop end and starts the next a rounding past the loop start (Dreist
+    /// #234, the original skips it). A wrap inside a block played that step
+    /// in the block's tail and carries on from there.
+    fn host_loop_wrap(&mut self, to: f64) {
+        let Some((start, end)) = self.song.host_loop else { return };
+        let len = end - start;
+        // A few samples of host rounding.
+        if ((self.ppq - to) - len).abs() > 1e-3 || to < start - 1e-3 || to >= end {
+            return;
+        }
+        for e in &mut self.engines {
+            if e.state.last_play_position >= 0.0 {
+                // A negative position means none: a loop from 0 starts its
+                // window at 0.
+                e.state.last_play_position = (e.state.last_play_position - len * 4.0 * e.timing.tempo_multiplier).max(0.0);
+            }
+        }
     }
 
     /// Continue from the engine this one replaces (an editor rebuild,
@@ -3223,6 +3246,45 @@ mod tests {
         assert_eq!(g.ppq, at, "the host owns the position");
         g.process(&mut l, &mut r);
         assert!(!resynced(&g));
+    }
+
+    /// A host loop over one bar with the first step on: every pass plays
+    /// it once, at the loop start, whether the host ends a block at the
+    /// loop end (its next block starts at the loop start, give or take a
+    /// rounding) or wraps inside a block (Dreist #234).
+    #[test]
+    fn host_loop_plays_the_first_step_every_pass() {
+        const LOOP: usize = 88_200; // 4 QN at 120 BPM, 44.1 kHz
+        let mut bad = Vec::new();
+        for (block, ends_at_loop, nudge) in [(512, true, 1e-9), (512, true, 0.0), (500, false, 0.0), (441, true, -1e-9)] {
+            let doc = dreist_formats::Node::parse(r#"<root version="3000"><Engine name="Engine0" /></root>"#).unwrap();
+            let mut g = Dreist::from_document(&doc, std::path::Path::new("."), 44_100.0, RenderOptions::default(), &mut Default::default()).unwrap();
+            g.send_notes = true;
+            g.engines[0].patterns[0].tracks[0].steps[0].on = true;
+            g.set_host_loop(Some((0.0, 4.0)));
+            g.set_transport(true, 120.0, Some(0.0));
+            let mut at = 0usize; // samples played
+            let mut hits = Vec::new();
+            while at < 3 * LOOP + 1000 {
+                // Hosts that end a block at the loop end.
+                let left = LOOP - at % LOOP;
+                let n = if ends_at_loop && left < block { left } else { block };
+                let pos = (at % LOOP) as f64 / 22_050.0;
+                let ppq = if at > 0 && at.is_multiple_of(LOOP) { nudge } else { pos };
+                g.set_host_loop(Some((0.0, 4.0)));
+                g.set_transport(true, 120.0, Some(ppq));
+                let (mut l, mut r) = (vec![0.0; n], vec![0.0; n]);
+                g.process(&mut l, &mut r);
+                hits.extend(g.midi_out.iter().filter(|(_, d)| d[0] == 0x90).map(|(t, _)| at + *t as usize));
+                at += n;
+            }
+            let want: Vec<usize> = (0..4).map(|k| k * LOOP).collect();
+            let on_time = hits.len() == want.len() && hits.iter().zip(&want).all(|(h, w)| h.abs_diff(*w) <= 1);
+            if !on_time {
+                bad.push(format!("block {block}, ends at the loop end {ends_at_loop}, restart {nudge}: {hits:?}"));
+            }
+        }
+        assert!(bad.is_empty(), "{bad:#?}");
     }
 
     #[test]

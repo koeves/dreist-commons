@@ -20,6 +20,8 @@ pub mod gl;
 pub use clipboard::*;
 pub use event::*;
 pub use mouse_cursor::MouseCursor;
+#[cfg(target_os = "windows")]
+pub use win::ImageCursor;
 pub use window::*;
 pub use window_info::*;
 pub use window_open_options::*;

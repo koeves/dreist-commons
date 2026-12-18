@@ -134,7 +134,7 @@ impl<P: Plugin> Backend<P> for CpalMidir {
             if let Some(input) = &self.input {
                 // Data is sent to the output data callback using a wait-free ring buffer
                 let (rb_producer, rb_consumer) = RingBuffer::new(
-                    self.output.config.channels as usize * self.config.period_size as usize,
+                    input.config.channels as usize * self.config.period_size as usize,
                 );
                 input_rb_consumer = Some(rb_consumer);
 
@@ -444,29 +444,20 @@ impl CpalMidir {
                 let input_configs: Vec<_> = device
                     .supported_input_configs()
                     .context("Could not get supported audio input configurations")?
-                    .filter(|c| match c.buffer_size() {
-                        cpal::SupportedBufferSize::Range { min, max } => {
-                            c.channels() as usize == num_input_channels
-                                && (c.min_sample_rate()..=c.max_sample_rate())
-                                    .contains(&requested_sample_rate)
-                                && (min..=max).contains(&&config.period_size)
-                        }
-                        cpal::SupportedBufferSize::Unknown => false,
-                    })
                     .collect();
-                let input_config_range = input_configs
-                    .iter()
-                    // Prefer floating point samples to avoid conversions
-                    .find(|c| c.sample_format() == SampleFormat::F32)
-                    .or_else(|| input_configs.first())
-                    .cloned()
-                    .with_context(|| {
-                        format!(
-                            "The audio input device does not support {} audio channels at a \
-                             sample rate of {} Hz and a period size of {} samples",
-                            num_input_channels, config.sample_rate, config.period_size,
-                        )
-                    })?;
+                let input_config_range = choose_config(
+                    &input_configs,
+                    num_input_channels,
+                    requested_sample_rate,
+                    config.period_size,
+                )
+                .with_context(|| {
+                    format!(
+                        "The audio input device does not support {} or more audio channels at a \
+                         sample rate of {} Hz and a period size of {} samples",
+                        num_input_channels, config.sample_rate, config.period_size,
+                    )
+                })?;
 
                 // We already checked that these settings are valid
                 let input_config = StreamConfig {
@@ -492,25 +483,17 @@ impl CpalMidir {
             let output_configs: Vec<_> = output_device
                 .supported_output_configs()
                 .context("Could not get supported audio output configurations")?
-                .filter(|c| match c.buffer_size() {
-                    cpal::SupportedBufferSize::Range { min, max } => {
-                        c.channels() as usize == num_output_channels
-                            && (c.min_sample_rate()..=c.max_sample_rate())
-                                .contains(&requested_sample_rate)
-                            && (min..=max).contains(&&config.period_size)
-                    }
-                    cpal::SupportedBufferSize::Unknown => false,
-                })
                 .collect();
-            let output_config_range = output_configs
-                .iter()
-                .find(|c| c.sample_format() == SampleFormat::F32)
-                .or_else(|| output_configs.first())
-                .cloned()
-                .with_context(|| {
+            let output_config_range = choose_config(
+                &output_configs,
+                num_output_channels,
+                requested_sample_rate,
+                config.period_size,
+            )
+            .with_context(|| {
                     format!(
-                        "The audio output device does not support {} audio channels at a sample \
-                         rate of {} Hz and a period size of {} samples",
+                        "The audio output device does not support {} or more audio channels at a \
+                         sample rate of {} Hz and a period size of {} samples",
                         num_output_channels, config.sample_rate, config.period_size,
                     )
                 })?;
@@ -699,8 +682,9 @@ impl CpalMidir {
             _ => (period * 8).max(Duration::from_millis(2000)),
         };
         nih_log!(
-            "Audio output: '{}', {} Hz, {} samples per period{}",
+            "Audio output: '{}', {} channels, {} Hz, {} samples per period{}",
             self.output.device.name().unwrap_or_default(),
+            self.output.config.channels,
             self.output.config.sample_rate.0,
             self.config.period_size,
             if cfg!(target_os = "linux") {
@@ -825,6 +809,13 @@ impl CpalMidir {
             .main_input_channels
             .map(NonZeroU32::get)
             .unwrap_or(0) as usize;
+        // The devices may have more channels than the plugin: the plugin's channels go to and come
+        // from the first ones.
+        let device_output_channels = self.output.config.channels as usize;
+        let device_input_channels = self
+            .input
+            .as_ref()
+            .map_or(0, |input| input.config.channels as usize);
         // This may contain excess unused space at the end if we get fewer samples than configured
         // from CPAL
         let mut main_io_storage = vec![vec![0.0f32; buffer_size]; num_output_channels];
@@ -893,20 +884,29 @@ impl CpalMidir {
             // storage buffers because it cannot assume that these buffers are safe to write to.
             // Because of that we'll never need to reinitialize these, and the output storage is
             // write-only (with `BufferManager` always zeroing them out when creating the buffers).
+            // Even though we told CPAL that we wanted `buffer_size` samples, it may still give us
+            // fewer. If we receive more than what we configured, then this will panic.
+            let actual_sample_count = data.len() / device_output_channels.max(1);
+            assert!(
+                actual_sample_count <= buffer_size,
+                "Received {actual_sample_count} samples, while the configured buffer size is \
+                 {buffer_size}"
+            );
             match &mut input_rb_consumer {
                 Some(input_rb_consumer) => {
-                    for channel in main_io_storage.iter_mut() {
-                        for sample in channel {
-                            loop {
-                                // Keep spinning on this if the output callback somehow outpaces the
-                                // input callback
-                                if let Ok(input_sample) = input_rb_consumer.pop() {
-                                    *sample = input_sample;
-                                    break;
-                                }
+                    deinterleave_input(
+                        || loop {
+                            // Keep spinning on this if the output callback somehow outpaces the
+                            // input callback
+                            if let Ok(input_sample) = input_rb_consumer.pop() {
+                                break input_sample;
                             }
-                        }
-                    }
+                        },
+                        &mut main_io_storage,
+                        actual_sample_count,
+                        device_input_channels,
+                        num_input_channels,
+                    );
                 }
                 None => {
                     for channel in main_io_storage.iter_mut() {
@@ -949,14 +949,6 @@ impl CpalMidir {
             }
 
             {
-                // Even though we told CPAL that we wanted `buffer_size` samples, it may still give
-                // us fewer. If we receive more than what we configured, then this will panic.
-                let actual_sample_count = data.len() / num_output_channels;
-                assert!(
-                    actual_sample_count <= buffer_size,
-                    "Received {actual_sample_count} samples, while the configured buffer size is \
-                     {buffer_size}"
-                );
                 let buffers = unsafe {
                     buffer_manager.create_buffers(0, actual_sample_count, |buffer_sources| {
                         *buffer_sources.main_output_channel_pointers = Some(ChannelPointers {
@@ -1026,11 +1018,7 @@ impl CpalMidir {
 
             // The buffer's samples need to be written to `data` in an interlaced format
             // SAFETY: Dropping `buffers` allows us to borrow `main_io_storage` again
-            for (i, output_sample) in data.iter_mut().enumerate() {
-                let ch = i % num_output_channels;
-                let n = i / num_output_channels;
-                *output_sample = T::from_sample(main_io_storage[ch][n]);
-            }
+            interleave_output(&main_io_storage, data, device_output_channels);
 
             if let Some(output_event_rb_producer) = &mut output_event_rb_producer {
                 for event in midi_output_events.drain(..) {
@@ -1046,6 +1034,75 @@ impl CpalMidir {
 
             num_processed_samples += buffer_size;
         }
+    }
+}
+
+/// The device configuration to open for `wanted` plugin channels at `sample_rate` and
+/// `period_size`: one with exactly `wanted` channels, else the one with the fewest channels above
+/// that (an interface such as an aggregate device reports all its outputs as one configuration),
+/// preferring floating point samples.
+fn choose_config(
+    configs: &[cpal::SupportedStreamConfigRange],
+    wanted: usize,
+    sample_rate: cpal::SampleRate,
+    period_size: u32,
+) -> Option<cpal::SupportedStreamConfigRange> {
+    let usable = |c: &&cpal::SupportedStreamConfigRange| match c.buffer_size() {
+        cpal::SupportedBufferSize::Range { min, max } => {
+            c.channels() as usize >= wanted
+                && (c.min_sample_rate()..=c.max_sample_rate()).contains(&sample_rate)
+                && (*min..=*max).contains(&period_size)
+        }
+        cpal::SupportedBufferSize::Unknown => false,
+    };
+    let channels = configs.iter().filter(usable).map(|c| c.channels()).min()?;
+    let usable: Vec<_> = configs.iter().filter(usable).filter(|c| c.channels() == channels).collect();
+    usable
+        .iter()
+        .find(|c| c.sample_format() == SampleFormat::F32)
+        .or_else(|| usable.first())
+        .map(|c| **c)
+}
+
+/// Write the plugin's channels into the first channels of the interleaved device buffer `data`
+/// of `device_channels` channels, zeroing the device channels past them.
+fn interleave_output<T: Sample + FromSample<f32>>(
+    storage: &[Vec<f32>],
+    data: &mut [T],
+    device_channels: usize,
+) {
+    for (frame, samples) in data.chunks_mut(device_channels.max(1)).enumerate() {
+        for (ch, sample) in samples.iter_mut().enumerate() {
+            *sample = match storage.get(ch) {
+                Some(channel) => T::from_sample(channel[frame]),
+                None => T::EQUILIBRIUM,
+            };
+        }
+    }
+}
+
+/// Read `frames` interleaved frames of `device_channels` channels from `pop` into the plugin's
+/// channel `storage`, keeping the first `used_channels` device channels and zeroing the rest of
+/// the plugin's channels.
+fn deinterleave_input(
+    mut pop: impl FnMut() -> f32,
+    storage: &mut [Vec<f32>],
+    frames: usize,
+    device_channels: usize,
+    used_channels: usize,
+) {
+    for frame in 0..frames {
+        for ch in 0..device_channels {
+            let sample = pop();
+            if ch < used_channels {
+                if let Some(channel) = storage.get_mut(ch) {
+                    channel[frame] = sample;
+                }
+            }
+        }
+    }
+    for channel in storage.iter_mut().skip(used_channels) {
+        channel.fill(0.0);
     }
 }
 
@@ -1198,5 +1255,74 @@ mod rtkit {
             // SAFETY: libdbus sets a NUL-terminated message with the error.
             unsafe { CStr::from_ptr(err.message) }.to_string_lossy().into_owned()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cpal::{SampleRate, SupportedBufferSize, SupportedStreamConfigRange};
+
+    fn range(channels: u16, format: SampleFormat) -> SupportedStreamConfigRange {
+        SupportedStreamConfigRange::new(
+            channels,
+            SampleRate(44100),
+            SampleRate(96000),
+            SupportedBufferSize::Range { min: 15, max: 4096 },
+            format,
+        )
+    }
+
+    #[test]
+    fn config_choice_takes_a_device_with_more_channels() {
+        for channels in [4, 24] {
+            let configs = [range(channels, SampleFormat::F32)];
+            let chosen = choose_config(&configs, 2, SampleRate(48000), 512).unwrap();
+            assert_eq!(chosen.channels(), channels);
+        }
+    }
+
+    #[test]
+    fn config_choice_prefers_the_exact_channel_count() {
+        let configs = [range(8, SampleFormat::F32), range(2, SampleFormat::I16), range(4, SampleFormat::F32)];
+        let chosen = choose_config(&configs, 2, SampleRate(48000), 512).unwrap();
+        assert_eq!(chosen.channels(), 2);
+        let configs = [range(8, SampleFormat::F32), range(4, SampleFormat::I16), range(4, SampleFormat::F32)];
+        let chosen = choose_config(&configs, 2, SampleRate(48000), 512).unwrap();
+        assert_eq!((chosen.channels(), chosen.sample_format()), (4, SampleFormat::F32));
+    }
+
+    #[test]
+    fn config_choice_rejects_too_few_channels_and_wrong_rate_or_period() {
+        let configs = [range(1, SampleFormat::F32)];
+        assert!(choose_config(&configs, 2, SampleRate(48000), 512).is_none());
+        let configs = [range(2, SampleFormat::F32)];
+        assert!(choose_config(&configs, 2, SampleRate(192000), 512).is_none());
+        assert!(choose_config(&configs, 2, SampleRate(48000), 8192).is_none());
+    }
+
+    #[test]
+    fn interleave_writes_the_plugin_channels_first_and_zeroes_the_rest() {
+        let storage = vec![vec![0.1, 0.2, 0.3], vec![-0.1, -0.2, -0.3]];
+        let mut data = [9.0f32; 12];
+        interleave_output(&storage, &mut data, 4);
+        assert_eq!(data, [0.1, -0.1, 0.0, 0.0, 0.2, -0.2, 0.0, 0.0, 0.3, -0.3, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn deinterleave_reads_the_first_device_channels() {
+        let mut samples = (0..12).map(|i| i as f32);
+        let mut storage = vec![vec![9.0; 4]; 2];
+        deinterleave_input(|| samples.next().unwrap(), &mut storage, 3, 4, 2);
+        assert_eq!(storage, vec![vec![0.0, 4.0, 8.0, 9.0], vec![1.0, 5.0, 9.0, 9.0]]);
+        assert_eq!(samples.next(), None);
+    }
+
+    #[test]
+    fn deinterleave_zeroes_plugin_channels_without_input() {
+        let mut samples = (0..3).map(|i| i as f32 + 1.0);
+        let mut storage = vec![vec![9.0; 3]; 2];
+        deinterleave_input(|| samples.next().unwrap(), &mut storage, 3, 1, 1);
+        assert_eq!(storage, vec![vec![1.0, 2.0, 3.0], vec![0.0, 0.0, 0.0]]);
     }
 }

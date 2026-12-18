@@ -52,13 +52,38 @@ fn grid(item: &str) -> Option<Grid> {
     Some(Grid { cols, rows, colours })
 }
 
+/// Leading marker of a pattern picture item ([re:7b2e94], the pattern
+/// templates of an Insert menu): the rest is one `1` (on) or `0` (off)
+/// per step. The item shows only the picture.
+pub const PATTERN: char = '\u{4}';
+/// A step's box: one every 10 px, 11 × 8, on steps filled 7 × 4 inside.
+const STEP_PITCH: f32 = 10.0;
+const STEP_W: f32 = 11.0;
+const STEP_H: f32 = 8.0;
+
+/// A pattern picture item of `steps`.
+pub fn pattern_item(steps: &[bool]) -> String {
+    std::iter::once(PATTERN).chain(steps.iter().map(|&on| if on { '1' } else { '0' })).collect()
+}
+
+/// The steps of a pattern picture item, if it is one.
+pub fn pattern_steps(item: &str) -> Option<Vec<bool>> {
+    let rest = item.strip_prefix(DISABLED).unwrap_or(item).strip_prefix(PATTERN)?;
+    Some(rest.chars().map(|c| c == '1').collect())
+}
+
+/// The picture's width ([re:7b2e94]: 11 per step).
+fn picture_w(item: &str) -> f32 {
+    pattern_steps(item).map_or(0.0, |s| s.len() as f32 * STEP_W)
+}
+
 /// The value of a slider item, if it is one.
 pub fn slider_value(item: &str) -> Option<f32> {
     item.strip_prefix(SLIDER).and_then(|v| v.parse().ok())
 }
 /// Row height ([re:5bef62]: every row is at
 /// least 20 px; text rows take max(font height, 20)).
-const ITEM_H: f32 = 20.0;
+pub const ITEM_H: f32 = 20.0;
 /// Check item icon column ([re:cbc42a]
 /// [re:02414f]: 20 × 20).
 const CHECK_W: f32 = 20.0;
@@ -84,7 +109,7 @@ fn is_disabled(item: &str) -> bool {
 }
 
 /// A sub menu item (the editors end its text with "▸").
-fn is_sub(item: &str) -> bool {
+pub fn is_sub(item: &str) -> bool {
     item.trim_end().ends_with('▸')
 }
 
@@ -100,7 +125,7 @@ fn label(item: &str) -> &str {
     t.trim_end().strip_suffix('▸').map(str::trim_end).unwrap_or(t)
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Menu {
     /// Path of the control that opened the menu.
     pub anchor: Vec<usize>,
@@ -114,9 +139,33 @@ pub struct Menu {
     /// Attached menu (menus of popup buttons): only the bottom
     /// corners are rounded; popup menus round all four.
     pub attached: bool,
+    /// The menus this one cascades from, outermost first ([re:4c1d6e]),
+    /// each lit on the item whose sub menu is open. Empty for a menu
+    /// opened by a control.
+    pub parents: Vec<Menu>,
 }
 
 impl Menu {
+    /// How deep this menu cascades: 0 for a menu opened by a control.
+    pub fn level(&self) -> usize {
+        self.parents.len()
+    }
+
+    /// The rectangle of this menu and the menus it cascades from.
+    pub fn bounds(&self) -> RectF {
+        let r = RectF::new(self.x, self.y, self.w, self.height());
+        self.parents.iter().fold(r, |a, m| {
+            let (x0, y0) = (a.x.min(m.x), a.y.min(m.y));
+            let (x1, y1) = ((a.x + a.w).max(m.x + m.w), (a.y + a.h).max(m.y + m.height()));
+            RectF::new(x0, y0, x1 - x0, y1 - y0)
+        })
+    }
+
+    /// Whether item `i` opens a sub menu.
+    pub fn opens_sub(&self, i: usize) -> bool {
+        self.items.get(i).is_some_and(|t| is_sub(t))
+    }
+
     pub fn height(&self) -> f32 {
         if let Some(g) = self.grid() {
             return (g.rows as f32 * PITCH + 2.0).max(ITEM_H);
@@ -142,7 +191,7 @@ impl Menu {
     /// Left of the text column ([re:9f38a4]: icon at x = 2,
     /// text at icon width + 2).
     fn text_x(&self) -> f32 {
-        if self.has_checks() { CHECK_W + 2.0 } else { 2.0 }
+        icon_w(&self.items, self.has_checks()) + 2.0
     }
 
     pub fn item_at(&self, x: f32, y: f32) -> Option<usize> {
@@ -176,6 +225,9 @@ impl Menu {
     /// sub menu indicator [re:c0278b], [re:606f7b]
     /// [re:5d7174], [re:5954a7].
     pub fn draw(&self, styles: &StyleSheet, p: &mut Painter) {
+        for m in &self.parents {
+            m.draw(styles, p);
+        }
         let fill = styles.colour(MENU_STYLE, "colFill", Colour::WHITE);
         let border = styles.colour(MENU_STYLE, "colBorder", Colour::BLACK);
         let hl = styles.colour(MENU_STYLE, "colAltFill", Colour::rgba(0, 228, 161, 255));
@@ -254,6 +306,20 @@ impl Menu {
                 let (ix, iy) = (self.x + 2.0 + ((CHECK_W - 8.0) / 2.0).floor(), y + ((ITEM_H - 8.0) / 2.0).floor());
                 p.fill_rect(RectF::new(ix, iy, 8.0, 8.0), text);
             }
+            if let Some(steps) = pattern_steps(item) {
+                // [re:7b2e94]: the boxes in the border colour, on steps
+                // filled inside; vertically centred in the icon column.
+                let c = crate::colour::standard("StandardControlBorder");
+                let (ix, iy) = (self.x + 2.0, y + ((ITEM_H - STEP_H) / 2.0).floor());
+                for (k, on) in steps.iter().enumerate() {
+                    let bx = ix + k as f32 * STEP_PITCH;
+                    p.stroke_rect(RectF::new(bx, iy, STEP_W, STEP_H).inset(0.5), c, 1.0);
+                    if *on {
+                        p.fill_rect(RectF::new(bx + 2.0, iy + 2.0, 7.0, 4.0), c);
+                    }
+                }
+                continue;
+            }
             let tw = (sub_x - tx - 2.0).max(0.0);
             // Text colour: alpha 0x80 when disabled.
             let tc = if is_disabled(item) { text.with_alpha(text.f_alpha() * 128.0 / 255.0) } else { text };
@@ -285,13 +351,51 @@ pub fn menu_width(styles: &StyleSheet, fonts: &mut crate::text::Fonts, items: &[
                 SLIDER_W
             } else if s.is_empty() {
                 0.0
+            } else if pattern_steps(s).is_some() {
+                // No text: the column's 10.
+                10.0
             } else {
                 fonts.measure(&font, label(s)).0 + 10.0
             }
         })
         .fold(0.0, f32::max);
     let sub = if items.iter().any(|s| is_sub(s)) { SUB_W + 4.0 } else { 0.0 };
-    (if checks { CHECK_W } else { 0.0 } + text + sub + 2.0).max(min)
+    (icon_w(items, checks) + text + sub + 2.0).max(min)
+}
+
+/// The icon column: the widest picture, or 20 for check items
+/// ([re:9f38a4]: the widest icon).
+fn icon_w(items: &[String], checks: bool) -> f32 {
+    items.iter().map(|i| picture_w(i)).fold(if checks { CHECK_W } else { 0.0 }, f32::max)
+}
+
+/// What an application keeps for each open level of a menu with sub
+/// menus ([re:4c1d6e]): the item actions of a menu go to its sub menu's
+/// state when the sub menu opens, and come back for a pick in a menu the
+/// sub menu cascades from.
+#[derive(Clone, Debug)]
+pub struct Cascade<T>(Vec<Option<T>>);
+
+impl<T> Default for Cascade<T> {
+    fn default() -> Self {
+        Cascade(Vec::new())
+    }
+}
+
+impl<T: Clone> Cascade<T> {
+    /// The state for the menu of the pick just reported: `current` (the
+    /// innermost menu's) or, for a pick in a menu a sub menu cascades from,
+    /// the state kept for that menu (none when another part of the
+    /// application opened that menu). It is kept for the sub menu the pick
+    /// may open.
+    pub fn pick(&mut self, app: &crate::app::App, current: Option<T>) -> Option<T> {
+        let (level, deepest) = app.menu_picked();
+        let s = if level < deepest { self.0.get(level).cloned().flatten() } else { current };
+        self.0.truncate(level);
+        self.0.resize(level, None);
+        self.0.push(s.clone());
+        s
+    }
 }
 
 fn mix(a: Colour, b: Colour, t: f32) -> Colour {
@@ -303,12 +407,48 @@ fn mix(a: Colour, b: Colour, t: f32) -> Colour {
 mod tests {
     use super::*;
 
+    /// [re:7b2e94]: a pattern picture item is its step boxes only: 11 per
+    /// step in the icon column (+ 2), the text column's 10, boxes every
+    /// 10 px stroked in the border colour, on steps filled 7 × 4 inside.
+    #[test]
+    fn pattern_pictures() {
+        let steps = [true, false, false, true];
+        let item = pattern_item(&steps);
+        assert_eq!(pattern_steps(&item).as_deref(), Some(&steps[..]));
+        assert_eq!(pattern_steps("Sine"), None);
+        let styles = StyleSheet::new();
+        let mut fonts = crate::text::Fonts::new(std::path::Path::new("/nonexistent"));
+        let items = vec![item.clone(), pattern_item(&[true; 2])];
+        let w = menu_width(&styles, &mut fonts, &items, None, 0.0);
+        assert_eq!(w, 44.0 + 10.0 + 2.0);
+        let m = Menu { items, w, ..Menu::default() };
+        assert_eq!(m.item_at(20.0, 10.0), Some(0));
+        let mut pm = tiny_skia::Pixmap::new(w as u32, 40).unwrap();
+        let mut p = Painter::new(&mut pm, &mut fonts, 1.0);
+        m.draw(&styles, &mut p);
+        drop(p);
+        let px = |x: u32, y: u32| {
+            let c = pm.pixel(x, y).unwrap().demultiply();
+            (c.red(), c.green(), c.blue())
+        };
+        let b = crate::colour::standard("StandardControlBorder");
+        let border = (b.r, b.g, b.b);
+        let fill = styles.colour(MENU_STYLE, "colFill", Colour::WHITE);
+        let fill = (fill.r, fill.g, fill.b);
+        // Row 0's boxes at (2, 6): frames, step 0 on, step 1 off.
+        assert_eq!(px(2, 8), border, "step 0's left edge");
+        assert_eq!(px(5, 9), border, "step 0 filled");
+        assert_eq!(px(15, 9), fill, "step 1 empty");
+        assert_eq!(px(12, 6), border, "step 1's top edge");
+        assert_eq!(px(35, 9), border, "step 3 filled");
+    }
+
     #[test]
     fn colour_grid_cells() {
         let mut colours = vec![None];
         colours.extend((1..64).map(|i| Some(Colour::rgba(i * 4, 0, 0, 255))));
         let item = colour_grid(&colours, 8);
-        let m = Menu { anchor: vec![], items: vec![item], checked: None, x: 100.0, y: 50.0, w: 122.0, hover: None, attached: false };
+        let m = Menu { anchor: vec![], items: vec![item], checked: None, x: 100.0, y: 50.0, w: 122.0, hover: None, attached: false, parents: Vec::new() };
         // 8 rows of 14 px + 2.
         assert_eq!(m.height(), 114.0);
         // Cell 0 at (x + 4, y + 2), 12 × 12, every 14 px.
