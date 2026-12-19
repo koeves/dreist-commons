@@ -2901,7 +2901,7 @@ mod tests {
         let mut app = v2_app(vec![list, v2_ctrl("CtrlPanel", "Else", crate::ctrl::Rect::new(100, 0, 100, 100), 0.0)]);
         app.key_lists = &["FileList"];
         let mut t = T(app, Vec::new());
-        let mut back = |t: &mut T| {
+        let back = |t: &mut T| {
             t.1.clear();
             crate::keys::key_down(t, &crate::keys::Key::Named("Backspace"), false);
             t.1.iter().find_map(|e| if let UiEvent::Shortcut { key, .. } = e { Some(key.clone()) } else { None })
