@@ -2162,6 +2162,10 @@ impl App {
         let parent_path = path[..path.len().saturating_sub(1)].to_vec();
         let v2 = self.v2_controls;
         let Some(c) = self.ctrl_mut(&path) else { return out };
+        // `springTo`: a knob that goes back there when it is let go.
+        if let Some(v) = c.attr("springTo").and_then(|v| v.parse().ok()) {
+            c.value = v;
+        }
         let momentary = c.attr_bool("optIsMomentary", false);
         if matches!(c.class.as_str(), "CtrlButton" | "CtrlPopupButton" | "CtrlDisclosureButton") {
             if momentary {
@@ -3085,6 +3089,22 @@ mod tests {
         app.mods.shift = false;
         assert!(last_value(&app.mouse_down(MouseButton::Left)).is_none());
         app.mouse_up(MouseButton::Left);
+    }
+
+    /// Dreist #268: a `springTo` knob follows the drag, then goes back.
+    #[test]
+    fn spring_knobs_go_back_when_let_go() {
+        let skin = Skin { dir: "/nonexistent".into(), ours: "/nonexistent".into(), theme: String::new(), styles: crate::style::StyleSheet::new(), cache: Default::default() };
+        let mut knob = Ctrl { class: "CtrlKnob".into(), name: "K".into(), rect: crate::ctrl::Rect::new(10, 10, 20, 20), visible: true, enabled: true, value: 0.5, ..Ctrl::default() };
+        knob.set_attr("springTo", "0.5".into());
+        let root = Ctrl { class: "root".into(), rect: crate::ctrl::Rect::new(0, 0, 100, 100), visible: true, enabled: true, children: vec![knob], ..Ctrl::default() };
+        let mut app = App::new(skin, root);
+        app.mouse_move(20.0, 20.0);
+        app.mouse_down(MouseButton::Left);
+        app.mouse_move(20.0, 0.0);
+        assert!((app.root.children[0].value - 0.6).abs() < 1e-4);
+        app.mouse_up(MouseButton::Left);
+        assert_eq!(app.root.children[0].value, 0.5);
     }
 
     #[test]
