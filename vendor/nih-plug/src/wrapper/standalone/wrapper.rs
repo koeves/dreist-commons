@@ -121,6 +121,22 @@ struct WrapperWindowHandler {
     /// This is used to communicate with the wrapper from the audio thread and from within the
     /// baseview window handler on the GUI thread.
     gui_task_receiver: channel::Receiver<GuiTask>,
+
+    /// The plugin's editor, which follows the window's size (Dreist patch).
+    editor: Arc<Mutex<Box<dyn Editor>>>,
+}
+
+/// Dreist patch: the window has a new logical size. An editor with a minimum size follows it, as it
+/// follows a plugin host's window.
+fn follow_window(editor: &dyn Editor, size: baseview::Size) {
+    let new = (size.width.round() as u32, size.height.round() as u32);
+    if editor.min_size().is_some() && new.0 > 0 && new.1 > 0 && new != editor.size() {
+        editor.set_size(new.0, new.1);
+    }
+}
+
+fn logical_size((width, height): (u32, u32)) -> baseview::Size {
+    baseview::Size { width: width as f64, height: height as f64 }
 }
 
 /// A message sent to the GUI thread.
@@ -136,6 +152,11 @@ impl WindowHandler for WrapperWindowHandler {
         while let Ok(task) = self.gui_task_receiver.try_recv() {
             match task {
                 GuiTask::Resize(new_width, new_height) => {
+                    // The minimum follows the editor's scale.
+                    let min_size = self.editor.lock().min_size();
+                    if let Some(min_size) = min_size {
+                        window.set_min_size(logical_size(min_size));
+                    }
                     window.resize(baseview::Size {
                         width: new_width as f64,
                         height: new_height as f64,
@@ -146,7 +167,10 @@ impl WindowHandler for WrapperWindowHandler {
         }
     }
 
-    fn on_event(&mut self, _window: &mut Window, _event: baseview::Event) -> EventStatus {
+    fn on_event(&mut self, _window: &mut Window, event: baseview::Event) -> EventStatus {
+        if let baseview::Event::Window(baseview::WindowEvent::Resized(info)) = event {
+            follow_window(&**self.editor.lock(), info.logical_size());
+        }
         EventStatus::Ignored
     }
 }
@@ -334,6 +358,8 @@ impl<P: Plugin, B: Backend<P>> Wrapper<P, B> {
                 };
 
                 let (width, height) = editor.lock().size();
+                let min_size = editor.lock().min_size().map(logical_size);
+                let editor = editor.clone();
                 Window::open_blocking(
                     WindowOpenOptions {
                         title: String::from(P::NAME),
@@ -341,6 +367,7 @@ impl<P: Plugin, B: Backend<P>> Wrapper<P, B> {
                             width: width as f64,
                             height: height as f64,
                         },
+                        min_size,
                         scale: scaling_policy,
                         gl_config: None,
                     },
@@ -370,6 +397,7 @@ impl<P: Plugin, B: Backend<P>> Wrapper<P, B> {
                         WrapperWindowHandler {
                             _editor_handle: editor_handle,
                             gui_task_receiver,
+                            editor,
                         }
                     },
                 )
@@ -675,5 +703,64 @@ impl<P: Plugin, B: Backend<P>> Wrapper<P, B> {
         self.request_resize();
 
         success
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::prelude::GuiContext;
+
+    struct Fake {
+        min: Option<(u32, u32)>,
+        size: (AtomicU32, AtomicU32),
+        calls: AtomicU32,
+    }
+
+    impl Editor for Fake {
+        fn spawn(&self, _: ParentWindowHandle, _: Arc<dyn GuiContext>) -> Box<dyn Any + Send> {
+            unreachable!()
+        }
+        fn size(&self) -> (u32, u32) {
+            (self.size.0.load(Ordering::Relaxed), self.size.1.load(Ordering::Relaxed))
+        }
+        fn min_size(&self) -> Option<(u32, u32)> {
+            self.min
+        }
+        fn set_size(&self, width: u32, height: u32) -> bool {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            self.size.0.store(width, Ordering::Relaxed);
+            self.size.1.store(height, Ordering::Relaxed);
+            true
+        }
+        fn set_scale_factor(&self, _: f32) -> bool {
+            true
+        }
+        fn param_value_changed(&self, _: &str, _: f32) {}
+        fn param_modulation_changed(&self, _: &str, _: f32) {}
+        fn param_values_changed(&self) {}
+    }
+
+    fn fake(min: Option<(u32, u32)>) -> Fake {
+        Fake { min, size: (800.into(), 600.into()), calls: 0.into() }
+    }
+
+    #[test]
+    fn a_resizable_editor_follows_the_window() {
+        let ed = fake(Some((400, 300)));
+        follow_window(&ed, logical_size((800, 600)));
+        assert_eq!(ed.calls.load(Ordering::Relaxed), 0, "already that size");
+        follow_window(&ed, baseview::Size { width: 1919.6, height: 1080.2 });
+        assert_eq!(ed.size(), (1920, 1080));
+        // A minimized window has no size.
+        follow_window(&ed, logical_size((0, 0)));
+        assert_eq!(ed.size(), (1920, 1080));
+    }
+
+    #[test]
+    fn a_fixed_editor_keeps_its_size() {
+        let ed = fake(None);
+        follow_window(&ed, logical_size((1920, 1080)));
+        assert_eq!(ed.calls.load(Ordering::Relaxed), 0);
     }
 }

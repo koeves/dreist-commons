@@ -19,6 +19,11 @@ pub struct WindowOpenOptions {
     /// position will be passed back as logical coordinates.
     pub size: Size,
 
+    /// Dreist patch: the smallest logical size the user can give a window
+    /// opened with [`crate::Window::open_blocking`]. Without one the window
+    /// keeps the size its handler asks for.
+    pub min_size: Option<Size>,
+
     /// The dpi scaling policy
     pub scale: WindowScalePolicy,
 
