@@ -11,12 +11,13 @@ use vst3_sys::base::{IBStream, IPluginBase};
 use vst3_sys::utils::SharedVstPtr;
 use vst3_sys::vst::{
     kNoParamId, kNoParentUnitId, kNoProgramListId, kRootUnitId, Event, EventTypes, IAudioProcessor,
-    IComponent, IEditController, IEventList, IMidiMapping, INoteExpressionController,
+    IComponent, IEditController, IEventList, IHostApplication, IMidiMapping,
+    INoteExpressionController,
     IParamValueQueue, IParameterChanges, IProcessContextRequirements, IUnitInfo,
     LegacyMidiCCOutEvent, NoteExpressionTypeInfo, NoteExpressionValueDescription, NoteOffEvent,
     NoteOnEvent, ParameterFlags, PolyPressureEvent, ProgramListInfo, TChar, UnitInfo,
 };
-use vst3_sys::VST3;
+use vst3_sys::{interfaces::IUnknown, VST3};
 use widestring::U16CStr;
 
 use super::inner::{ProcessEvent, WrapperInner};
@@ -892,9 +893,42 @@ impl<P: Vst3Plugin> Drop for Wrapper<P> {
     }
 }
 
+/// The name the host gives itself, empty without one.
+unsafe fn host_name(context: *mut c_void) -> String {
+    let Some(context) = vst3_sys::VstPtr::<dyn IUnknown>::shared(context as *mut _) else {
+        return String::new();
+    };
+    let Some(host) = context.cast::<dyn IHostApplication>() else {
+        return String::new();
+    };
+    // `String128`
+    let mut name = [0u16; 128];
+    if host.get_name(name.as_mut_ptr()) != kResultOk {
+        return String::new();
+    }
+    let len = name.iter().position(|c| *c == 0).unwrap_or(name.len());
+    String::from_utf16_lossy(&name[..len])
+}
+
+/// Studio One, also under its newer name Studio Pro, offers no routing for an instrument's `kAux`
+/// output buses. `exe` is the host's executable, for a context that gives no name.
+fn routes_no_aux_outputs(host: &str, exe: &str) -> bool {
+    [host, exe].iter().any(|name| {
+        let name = name.to_lowercase();
+        name.contains("studio one") || name.contains("studio pro")
+    })
+}
+
 impl<P: Vst3Plugin> IPluginBase for Wrapper<P> {
-    unsafe fn initialize(&self, _context: *mut c_void) -> tresult {
-        // We currently don't need or allow any initialization logic
+    unsafe fn initialize(&self, context: *mut c_void) -> tresult {
+        if P::VST3_AUX_OUTPUTS_AS_MAIN {
+            let exe = std::env::current_exe().unwrap_or_default();
+            self.inner.host_needs_main_outputs.store(
+                routes_no_aux_outputs(&host_name(context), &exe.to_string_lossy()),
+                Ordering::Relaxed,
+            );
+        }
+
         kResultOk
     }
 
@@ -1040,7 +1074,7 @@ impl<P: Vst3Plugin> IComponent for Wrapper<P> {
 
                     kResultOk
                 } else if aux_output_idx < current_audio_io_layout.aux_output_ports.len() {
-                    info.bus_type = if P::VST3_AUX_OUTPUTS_AS_MAIN {
+                    info.bus_type = if self.inner.host_needs_main_outputs.load(Ordering::Relaxed) {
                         vst3_sys::vst::BusTypes::kMain as i32
                     } else {
                         vst3_sys::vst::BusTypes::kAux as i32
@@ -1972,5 +2006,55 @@ impl<P: Vst3Plugin> IUnitInfo for Wrapper<P> {
         _data: SharedVstPtr<dyn IBStream>,
     ) -> tresult {
         kInvalidArgument
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A host that names itself.
+    #[VST3(implements(IHostApplication))]
+    struct Host {
+        name: &'static str,
+    }
+
+    impl IHostApplication for Host {
+        unsafe fn get_name(&self, name: *mut u16) -> tresult {
+            for (i, c) in self.name.encode_utf16().chain([0]).enumerate() {
+                *name.add(i) = c;
+            }
+            kResultOk
+        }
+        unsafe fn create_instance(
+            &self,
+            _: *const vst3_sys::IID,
+            _: *const vst3_sys::IID,
+            _: *mut *mut c_void,
+        ) -> tresult {
+            kNoInterface
+        }
+    }
+
+    #[test]
+    fn the_host_is_asked_for_its_name() {
+        let host = Box::into_raw(Host::allocate("Studio One"));
+        unsafe { (*host).add_ref() };
+        assert_eq!(unsafe { host_name(host as *mut c_void) }, "Studio One");
+        assert_eq!(unsafe { host_name(std::ptr::null_mut()) }, "");
+        unsafe { (*host).release() };
+    }
+
+    #[test]
+    fn only_studio_one_gets_main_outputs() {
+        assert!(routes_no_aux_outputs("Studio One", ""));
+        assert!(routes_no_aux_outputs("Fender Studio Pro", ""));
+        assert!(routes_no_aux_outputs(
+            "",
+            "/Applications/Studio One 7.app/Contents/MacOS/Studio One"
+        ));
+        for host in ["", "Ableton Live 12", "Cubase", "REAPER", "FL Studio", "Bitwig Studio"] {
+            assert!(!routes_no_aux_outputs(host, "/Applications/Host.app"), "{host}");
+        }
     }
 }

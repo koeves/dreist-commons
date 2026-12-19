@@ -14,8 +14,9 @@ pub trait Vst3Plugin: Plugin {
     /// truncated.
     const VST3_SUBCATEGORIES: &'static [Vst3SubCategory];
 
-    /// Report the auxiliary output ports as main buses (`kMain`) instead of `kAux`. Some hosts,
-    /// such as Studio One, offer no routing for an instrument's `kAux` output buses.
+    /// Report the auxiliary output ports as main buses (`kMain`) instead of `kAux` in hosts that
+    /// offer no routing for an instrument's `kAux` output buses (Studio One). Other hosts always get
+    /// `kAux`.
     const VST3_AUX_OUTPUTS_AS_MAIN: bool = false;
 
     /// [`VST3_CLASS_ID`][Self::VST3_CLASS_ID`] in the correct order for the current platform so
