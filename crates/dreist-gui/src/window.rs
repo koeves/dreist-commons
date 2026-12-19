@@ -393,6 +393,7 @@ impl<T: WindowApp> Handler<T> {
             }
         }
         keys.set_editing(self.app.app().is_editing());
+        keys.set_list(self.app.app().list_keys());
     }
 
     /// Ask for the tooltip of the control under the pointer.
@@ -406,6 +407,7 @@ impl<T: WindowApp> Handler<T> {
 impl<T: WindowApp> Drop for Handler<T> {
     fn drop(&mut self) {
         self.app.app().host_keys.set_editing(false);
+        self.app.app().host_keys.set_list(false);
     }
 }
 
@@ -676,7 +678,7 @@ impl<T: WindowApp> Handler<T> {
 fn options<T: WindowApp>(app: &mut T, title: &str, scale: WindowScalePolicy) -> WindowOpenOptions {
     let (w, h) = app.app().size();
     let ui = app.app().ui_scale.max(0.25) as f64;
-    WindowOpenOptions { title: title.into(), size: Size::new(w as f64 * ui, h as f64 * ui), scale, gl_config: None }
+    WindowOpenOptions { title: title.into(), size: Size::new(w as f64 * ui, h as f64 * ui), min_size: None, scale, gl_config: None }
 }
 
 fn build<T: WindowApp>(app: T) -> impl FnOnce(&mut Window) -> Handler<T> + Send + 'static {

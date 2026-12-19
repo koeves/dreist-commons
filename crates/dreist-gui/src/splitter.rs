@@ -29,7 +29,9 @@
 //!   edge (panel 1 keeps its size), else it stays (panel 0 keeps its size);
 //!   then the position is clamped as above. The port moves it from the
 //!   position last chosen rather than the clamped one, so a window shrunk
-//!   and grown back gets the chosen layout back.
+//!   and grown back gets the chosen layout back. That travel can be long,
+//!   so only a drag snaps a panel shut: a resize stops at its minimum, and
+//!   a panel that is shut stays shut.
 //! - Opening the editor [re:468d3b] → reading the saved state [re:a605da]: a saved
 //!   position ≥ 0 is clamped and applied.
 
@@ -75,14 +77,19 @@ fn length(c: &Ctrl) -> i32 {
 
 /// The clamped bar position.
 pub fn clamp(c: &Ctrl, p: i32) -> i32 {
+    clamp_to(c, p, true)
+}
+
+/// [`clamp`], with or without the snap that shuts a panel.
+fn clamp_to(c: &Ctrl, p: i32, snap: bool) -> i32 {
     let total = length(c) - dim(c);
     let (min0, min1) = (c.attr_i32("intMinSize0", 0), c.attr_i32("intMinSize1", 0));
     let mut v = p;
     if v > total - min1 {
-        v = if c.attr_bool("optSnapCollapse1", true) && v > total - min1 / 2 { total } else { total - min1 };
+        v = if snap && c.attr_bool("optSnapCollapse1", true) && v > total - min1 / 2 { total } else { total - min1 };
     }
     if v < min0 {
-        v = if c.attr_bool("optSnapCollapse0", true) && v < min0 / 2 { 0 } else { min0 };
+        v = if snap && c.attr_bool("optSnapCollapse0", true) && v < min0 / 2 { 0 } else { min0 };
     }
     let max0 = c.attr_i32("intMaxSize0", -1);
     if max0 != -1 && v > max0 {
@@ -117,7 +124,14 @@ pub fn follow_resize(c: &mut Ctrl, old: Rect) {
         _ => (position(c), if old_len > dim(c) { old_len } else { len }),
     };
     let keep1 = locked(c) || c.attr_bool("optDbClkCollapse1", true);
-    let p = clamp(c, p0 + if keep1 { len - len0 } else { 0 });
+    let (end0, end) = (len0 - dim(c), len - dim(c));
+    let p = if p0 <= 0 && c.attr_i32("intMinSize0", 0) > 0 && c.attr_bool("optSnapCollapse0", true) {
+        0
+    } else if p0 >= end0 && c.attr_i32("intMinSize1", 0) > 0 && c.attr_bool("optSnapCollapse1", true) {
+        end
+    } else {
+        clamp_to(c, p0 + if keep1 { len - len0 } else { 0 }, false)
+    };
     c.set_attr("intSplitPosition", p.to_string());
     set_wanted(c, p0, len0, p);
 }
@@ -226,5 +240,38 @@ mod tests {
         c.rect.h = 1000;
         follow_resize(&mut c, Rect::new(0, 0, 1390, 600));
         assert_eq!(position(&c), 300);
+    }
+
+    /// Shrinking the window never shuts an open panel, however far the bar
+    /// would travel, and a panel dragged shut stays shut.
+    #[test]
+    fn resizing_neither_shuts_nor_opens_a_panel() {
+        // RootSkin's MainSplitter: pattern editor over pad inspector.
+        let main = |p: i32, h: i32| {
+            let mut c = split(&[("intMinSize0", "190"), ("intMinSize1", "360"), ("intSplitterDim", "8")]);
+            c.rect.h = h;
+            set_position(&mut c, p);
+            c
+        };
+        let resize = |c: &mut Ctrl, h: i32| {
+            let old = c.rect;
+            c.rect.h = h;
+            follow_resize(c, old);
+            position(c)
+        };
+        for chosen in [190, 300, 372, 628] {
+            // At once, and a step at a time.
+            let (mut c, mut d) = (main(chosen, 996), main(chosen, 996));
+            assert_eq!(resize(&mut c, 546), 190, "from {chosen}");
+            for h in (546..996).rev() {
+                assert!(resize(&mut d, h) >= 190, "from {chosen} at {h}");
+            }
+            assert_eq!(position(&d), 190);
+            assert_eq!(resize(&mut c, 996), chosen, "the chosen layout comes back");
+        }
+        for h in [546, 800, 1400] {
+            assert_eq!(resize(&mut main(0, 746), h), 0, "shut above at {h}");
+            assert_eq!(resize(&mut main(738, 746), h), h - 8, "shut below at {h}");
+        }
     }
 }

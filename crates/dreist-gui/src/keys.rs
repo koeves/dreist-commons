@@ -79,6 +79,8 @@ pub fn key_down(t: &mut impl Target, key: &Key, captures: bool) -> Keyed {
         Key::Named("Escape") if t.app().escape() => Keyed::Used,
         Key::Named(name) if !editing => {
             let key = match *name {
+                // In a list Backspace goes back instead of deleting.
+                "Backspace" if t.app().list_keys() => "backspace",
                 "Backspace" | "Delete" => "delete",
                 "Left" => "left",
                 "Right" => "right",

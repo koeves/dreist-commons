@@ -20,7 +20,7 @@ use x11rb::wrapper::ConnectionExt as _;
 
 use super::XcbConnection;
 use crate::{
-    Event, MouseCursor, Size, WindowEvent, WindowHandler, WindowInfo, WindowOpenOptions,
+    Event, MouseCursor, PhySize, Size, WindowEvent, WindowHandler, WindowInfo, WindowOpenOptions,
     WindowScalePolicy,
 };
 
@@ -108,8 +108,11 @@ pub(crate) struct WindowInner {
     window_id: XWindow,
     pub(crate) window_info: WindowInfo,
     visual_id: Visualid,
-    /// A top-level window (no parent): its size is fixed, as on macOS.
+    /// A top-level window (no parent): its size is fixed unless it has a
+    /// smallest size, as on macOS.
     toplevel: bool,
+    /// Dreist patch: the smallest logical size of a resizable top-level window.
+    min_size: Cell<Option<Size>>,
     mouse_cursor: Cell<MouseCursor>,
 
     pub(crate) close_requested: Cell<bool>,
@@ -250,8 +253,16 @@ impl<'a> Window<'a> {
                 .bit_gravity(Gravity::NORTH_WEST),
         )?;
         if parent.is_none() {
-            let size = window_info.physical_size();
-            set_fixed_size(&xcb_connection, window_id, size.width, size.height)?;
+            match options.min_size {
+                Some(min) => {
+                    let min = WindowInfo::from_logical_size(min, window_info.scale());
+                    set_size_limits(&xcb_connection, window_id, min.physical_size(), None)?;
+                }
+                None => {
+                    let size = window_info.physical_size();
+                    set_size_limits(&xcb_connection, window_id, size, Some(size))?;
+                }
+            }
         }
         // Background mode: a user time of 0 asks the window manager not to
         // focus or raise the new top-level window (EWMH `_NET_WM_USER_TIME`).
@@ -328,6 +339,7 @@ impl<'a> Window<'a> {
             window_info,
             visual_id: visual_info.visual_id,
             toplevel: parent.is_none(),
+            min_size: Cell::new(options.min_size),
             mouse_cursor: Cell::new(MouseCursor::default()),
 
             close_requested: Cell::new(false),
@@ -385,13 +397,13 @@ impl<'a> Window<'a> {
         let scaling = self.inner.window_info.scale();
         let new_window_info = WindowInfo::from_logical_size(size, scaling);
 
-        if self.inner.toplevel {
+        if self.inner.toplevel && self.inner.min_size.get().is_none() {
             let size = new_window_info.physical_size();
-            let _ = set_fixed_size(
+            let _ = set_size_limits(
                 &self.inner.xcb_connection,
                 self.inner.window_id,
-                size.width,
-                size.height,
+                size,
+                Some(size),
             );
         }
         let _ = self.inner.xcb_connection.conn.configure_window(
@@ -404,6 +416,20 @@ impl<'a> Window<'a> {
 
         // This will trigger a `ConfigureNotify` event which will in turn change `self.window_info`
         // and notify the window handler about it
+    }
+
+    /// Dreist patch.
+    pub fn set_min_size(&mut self, size: Size) {
+        if self.inner.toplevel && self.inner.min_size.get().is_some() {
+            self.inner.min_size.set(Some(size));
+            let min = WindowInfo::from_logical_size(size, self.inner.window_info.scale());
+            let _ = set_size_limits(
+                &self.inner.xcb_connection,
+                self.inner.window_id,
+                min.physical_size(),
+                None,
+            );
+        }
     }
 
     #[cfg(feature = "opengl")]
@@ -439,16 +465,16 @@ pub fn copy_to_clipboard(_data: &str) {
     todo!()
 }
 
-/// Fix a top-level window's size (ICCCM `WM_NORMAL_HINTS` with equal minimum
-/// and maximum), so window managers do not offer to resize it: the content
+/// A top-level window's smallest and largest size (ICCCM `WM_NORMAL_HINTS`).
+/// With both equal, window managers do not offer to resize it: the content
 /// only changes size when the window handler asks, as on macOS.
-fn set_fixed_size(
-    connection: &XcbConnection, window: XWindow, width: u32, height: u32,
+fn set_size_limits(
+    connection: &XcbConnection, window: XWindow, min: PhySize, max: Option<PhySize>,
 ) -> Result<(), Box<dyn Error>> {
-    let size = (width as i32, height as i32);
+    let size = |s: PhySize| (s.width as i32, s.height as i32);
     let mut hints = x11rb::properties::WmSizeHints::new();
-    hints.min_size = Some(size);
-    hints.max_size = Some(size);
+    hints.min_size = Some(size(min));
+    hints.max_size = max.map(size);
     hints.set_normal_hints(&connection.conn, window)?;
     Ok(())
 }

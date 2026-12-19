@@ -2,12 +2,17 @@
 //! and would abort exports running in other tests).
 
 use dreist_engine::jobs;
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
+
+/// One test at a time: each would clear the other's stop request.
+static ALONE: Mutex<()> = Mutex::new(());
 
 /// A job that only ends when asked to stop ends on `stop_all`, and the
 /// request is cleared afterwards so later jobs run.
 #[test]
 fn stop_all_ends_jobs_that_check_stopping() {
+    let _alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
     jobs::spawn("stop-test", || {
         let until = Instant::now() + Duration::from_secs(60);
         while !jobs::stopping() && Instant::now() < until {
@@ -27,6 +32,7 @@ fn stop_all_ends_jobs_that_check_stopping() {
 /// at its first progress step instead of rendering on.
 #[test]
 fn exports_abort_while_jobs_stop() {
+    let _alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
     let p = dreist_formats::legacy::content_dir().join(dreist_formats::legacy::DEMO_FACTORY).join("Presets/Hollow.geist");
     let Ok(proj) = dreist_formats::Project::load(&p) else { return };
     let samples = dreist_formats::model::samples_dir(&p);

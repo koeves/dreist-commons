@@ -10,8 +10,8 @@ use winapi::um::winuser::{
     LoadCursorW, PostMessageW, RegisterClassW, ReleaseCapture, SetCapture, SetCursor, SetFocus,
     SetProcessDpiAwarenessContext, SetTimer, SetWindowLongPtrW, SetWindowPos, TrackMouseEvent,
     TranslateMessage, UnregisterClassW, CS_OWNDC, GET_XBUTTON_WPARAM, GWLP_USERDATA, HTCLIENT,
-    IDC_ARROW, MSG, PAINTSTRUCT, SWP_NOMOVE, SWP_NOZORDER, TRACKMOUSEEVENT, WHEEL_DELTA, WM_CHAR,
-    WM_CLOSE, WM_CREATE, WM_DPICHANGED, WM_INPUTLANGCHANGE, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
+    IDC_ARROW, MINMAXINFO, MSG, PAINTSTRUCT, SWP_NOMOVE, SWP_NOZORDER, TRACKMOUSEEVENT, WHEEL_DELTA, WM_CHAR,
+    WM_CLOSE, WM_CREATE, WM_DPICHANGED, WM_GETMINMAXINFO, WM_INPUTLANGCHANGE, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSELEAVE, WM_MOUSEMOVE,
     WM_MOUSEWHEEL, WM_NCDESTROY, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR,
     WM_SHOWWINDOW, WM_SIZE, WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_USER,
@@ -350,6 +350,23 @@ unsafe fn wnd_proc_inner(
                 None
             }
         }
+        // Dreist patch: the smallest size of a resizable standalone window, decorations included.
+        WM_GETMINMAXINFO => {
+            let min = window_state.min_size.get()?;
+            let min = WindowInfo::from_logical_size(min, window_state.window_info.borrow().scale());
+            let mut rect = RECT {
+                left: 0,
+                top: 0,
+                right: min.physical_size().width as i32,
+                bottom: min.physical_size().height as i32,
+            };
+            AdjustWindowRectEx(&mut rect, window_state.dw_style, FALSE, 0);
+            let track = &mut (*(lparam as *mut MINMAXINFO)).ptMinTrackSize;
+            track.x = rect.right - rect.left;
+            track.y = rect.bottom - rect.top;
+
+            Some(0)
+        }
         WM_SIZE => {
             let mut window = crate::Window::new(window_state.create_window());
 
@@ -507,6 +524,8 @@ pub(super) struct WindowState {
     _drop_target: RefCell<Option<Rc<DropTarget>>>,
     scale_policy: WindowScalePolicy,
     dw_style: u32,
+    /// Dreist patch: the smallest logical size of a resizable standalone window.
+    min_size: Cell<Option<Size>>,
     /// The physical size and scale the handler last got in a `Resized` event. `WM_SIZE` arrives
     /// during `CreateWindowExW`, before there is a handler, and a scale change updates
     /// `window_info` before the `WM_SIZE` it causes, so comparing against `window_info` would
@@ -681,23 +700,28 @@ impl Window<'_> {
             let flags = if parented {
                 WS_CHILD | WS_VISIBLE
             } else {
+                // Dreist patch: without a smallest size the contents do not follow the frame.
+                let resizable =
+                    if options.min_size.is_some() { WS_SIZEBOX | WS_MAXIMIZEBOX } else { 0 };
                 WS_POPUPWINDOW
                     | WS_CAPTION
                     | WS_VISIBLE
-                    | WS_SIZEBOX
                     | WS_MINIMIZEBOX
-                    | WS_MAXIMIZEBOX
                     | WS_CLIPSIBLINGS
+                    | resizable
             };
 
             if !parented {
-                AdjustWindowRectEx(&mut rect, flags, FALSE, 0);
                 // A window takes the process's DPI awareness when it is created, so this has to
                 // come first (Windows 10 and later). A plugin's window lives in the host's process,
                 // whose awareness is the host's to set.
                 SetProcessDpiAwarenessContext(
                     winapi::shared::windef::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE,
                 );
+                // Dreist patch: after the awareness, which the frame's size depends on. On a scaled
+                // display the frame would otherwise count as the smaller one of 96 dpi, and the
+                // contents lose the difference at the bottom.
+                AdjustWindowRectEx(&mut rect, flags, FALSE, 0);
             }
 
             let hwnd = CreateWindowExW(
@@ -744,6 +768,7 @@ impl Window<'_> {
                 _drop_target: RefCell::new(None),
                 scale_policy: options.scale,
                 dw_style: flags,
+                min_size: Cell::new(options.min_size.filter(|_| !parented)),
                 notified: Cell::new(None),
 
                 deferred_tasks: RefCell::new(VecDeque::with_capacity(4)),
@@ -843,6 +868,13 @@ impl Window<'_> {
         // event has been handled
         let task = WindowTask::Resize(size);
         self.state.deferred_tasks.borrow_mut().push_back(task);
+    }
+
+    /// Dreist patch.
+    pub fn set_min_size(&mut self, size: Size) {
+        if self.state.min_size.get().is_some() {
+            self.state.min_size.set(Some(size));
+        }
     }
 
     pub fn set_image_cursor(&mut self, cursor: super::ImageCursor) {
