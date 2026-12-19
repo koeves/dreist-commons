@@ -175,6 +175,10 @@ pub struct App {
     /// Keys the plugin host passes to the editor instead of its window
     /// (taken by the window each frame).
     pub host_keys: std::sync::Arc<crate::hostkeys::HostKeys>,
+    /// The overloads of the lists that take the arrow keys, Return and
+    /// Backspace once they are pressed ([`App::list_keys`]).
+    pub key_lists: &'static [&'static str],
+    list_pressed: bool,
     /// The current drag already left the window.
     drag_left: bool,
     /// Menu slider item being dragged.
@@ -298,6 +302,8 @@ impl App {
             dragging: false,
             drag_out: None,
             host_keys: Default::default(),
+            key_lists: &[],
+            list_pressed: false,
             drag_left: false,
             menu_slider: None,
             left_held: false,
@@ -1581,8 +1587,18 @@ impl App {
         crate::render::opt_bool(&self.skin.styles, st, c, k, false)
     }
 
+    /// Whether the keys go to a list: the last press was in one of
+    /// [`App::key_lists`] and no text box is being edited.
+    pub fn list_keys(&self) -> bool {
+        self.list_pressed && !self.is_editing()
+    }
+
     fn mouse_down_inner(&mut self, button: MouseButton) -> Vec<UiEvent> {
         let (x, y) = self.mouse;
+        if self.menu.is_none() {
+            let hit = self.hit(x, y);
+            self.list_pressed = (0..=hit.len()).any(|n| self.ctrl(&hit[..n]).is_some_and(|c| self.key_lists.contains(&c.overload.as_str())));
+        }
         if button == MouseButton::Left {
             self.press_at = (x, y);
             self.dragging = false;
@@ -2866,6 +2882,38 @@ mod tests {
         let ev = app.mouse_move(70.0, 8.0);
         assert!(!ev.iter().any(|e| matches!(e, UiEvent::ValueChanged { .. })));
         app.mouse_up(MouseButton::Left);
+    }
+
+    /// A press in a key list gives it the keys until a press elsewhere.
+    #[test]
+    fn a_pressed_list_has_the_keys() {
+        struct T(App, Vec<UiEvent>);
+        impl crate::keys::Target for T {
+            fn app(&mut self) -> &mut App {
+                &mut self.0
+            }
+            fn event(&mut self, ev: &UiEvent) {
+                self.1.push(ev.clone());
+            }
+        }
+        let mut list = v2_ctrl("CtrlPanel", "Files", crate::ctrl::Rect::new(0, 0, 100, 100), 0.0);
+        list.overload = "FileList".into();
+        let mut app = v2_app(vec![list, v2_ctrl("CtrlPanel", "Else", crate::ctrl::Rect::new(100, 0, 100, 100), 0.0)]);
+        app.key_lists = &["FileList"];
+        let mut t = T(app, Vec::new());
+        let mut back = |t: &mut T| {
+            t.1.clear();
+            crate::keys::key_down(t, &crate::keys::Key::Named("Backspace"), false);
+            t.1.iter().find_map(|e| if let UiEvent::Shortcut { key, .. } = e { Some(key.clone()) } else { None })
+        };
+        assert_eq!(back(&mut t).as_deref(), Some("delete"));
+        for (x, on) in [(50.0, true), (150.0, false), (50.0, true)] {
+            t.0.mouse_move(x, 50.0);
+            t.0.mouse_down(MouseButton::Left);
+            t.0.mouse_up(MouseButton::Left);
+            assert_eq!(t.0.list_keys(), on);
+            assert_eq!(back(&mut t).as_deref(), Some(if on { "backspace" } else { "delete" }));
+        }
     }
 
     fn v2_app(children: Vec<Ctrl>) -> App {

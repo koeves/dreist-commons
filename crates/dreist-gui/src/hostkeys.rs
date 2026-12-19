@@ -50,20 +50,26 @@ pub mod modifier {
 #[derive(Debug, Default)]
 pub struct HostKeys {
     editing: AtomicBool,
+    list: AtomicBool,
     queue: Mutex<Vec<HostKey>>,
 }
 
 impl HostKeys {
     /// A key from the host's VST3 `onKeyDown` / `onKeyUp`: true when the
-    /// editor takes it. Only while a text box is edited, and only on
-    /// Windows (elsewhere the hosts give the editor's window the keys), so
-    /// the host keeps its own shortcuts.
+    /// editor takes it. Only while a text box is edited, or for the keys of
+    /// a list in use ([`list_key`]), and only on Windows (elsewhere the hosts
+    /// give the editor's window the keys), so the host keeps its own
+    /// shortcuts.
     pub fn vst3(&self, down: bool, character: u16, key_code: i16, modifiers: i16) -> bool {
-        if !cfg!(windows) || !self.editing.load(Ordering::Relaxed) {
+        if !cfg!(windows) || !self.wants(key_code, modifiers) {
             return false;
         }
         self.push(HostKey { down, character, key_code, modifiers });
         true
+    }
+
+    fn wants(&self, key_code: i16, modifiers: i16) -> bool {
+        self.editing.load(Ordering::Relaxed) || (self.list.load(Ordering::Relaxed) && list_key(key_code, modifiers))
     }
 
     fn push(&self, key: HostKey) {
@@ -75,15 +81,43 @@ impl HostKeys {
         self.editing.store(editing, Ordering::Relaxed);
     }
 
+    /// Whether a list has the keys ([`crate::app::App::list_keys`]; the
+    /// window sets it each frame).
+    pub fn set_list(&self, list: bool) {
+        self.list.store(list, Ordering::Relaxed);
+    }
+
     /// The keys passed since the last call, oldest first.
     pub fn take(&self) -> Vec<HostKey> {
         std::mem::take(&mut *self.queue.lock().unwrap_or_else(|e| e.into_inner()))
     }
 }
 
+/// The keys that move through a list: the arrows, Return and Backspace,
+/// with no modifier but Shift.
+fn list_key(key_code: i16, modifiers: i16) -> bool {
+    modifiers & !modifier::SHIFT == 0 && matches!(key_code, vk::UP | vk::DOWN | vk::LEFT | vk::RIGHT | vk::RETURN | vk::ENTER | vk::BACK)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_list_in_use_takes_its_keys_only() {
+        let keys = HostKeys::default();
+        assert!(!keys.wants(vk::DOWN, 0));
+        keys.set_list(true);
+        for k in [vk::UP, vk::DOWN, vk::LEFT, vk::RIGHT, vk::RETURN, vk::BACK] {
+            assert!(keys.wants(k, 0), "{k}");
+        }
+        assert!(keys.wants(vk::LEFT, modifier::SHIFT));
+        assert!(!keys.wants(vk::SPACE, 0), "the host's transport key");
+        assert!(!keys.wants(vk::DOWN, modifier::COMMAND));
+        assert!(!keys.wants(0, 0), "typed characters");
+        keys.set_list(false);
+        assert!(!keys.wants(vk::DOWN, 0));
+    }
 
     #[test]
     fn keys_pass_only_while_a_text_box_is_edited() {
