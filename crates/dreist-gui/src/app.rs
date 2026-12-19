@@ -121,6 +121,16 @@ impl PathCache {
     }
 }
 
+/// A window the user sized ([`App::set_fit_window`]).
+#[derive(Clone, Debug, PartialEq)]
+struct Fit {
+    window: (u32, u32),
+    /// The size is the layout × the UI scale.
+    plain: bool,
+    /// The UI scale the size was set at.
+    ui_scale: f32,
+}
+
 pub struct App {
     pub skin: Skin,
     pub root: Ctrl,
@@ -163,6 +173,12 @@ pub struct App {
     /// UI scale (`LastEditorScaleFactor` / 100): window size, drawing and
     /// mouse coordinates are multiplied by it.
     pub ui_scale: f32,
+    /// The window of an editor with one fixed layout, which the user may
+    /// size: see [`App::set_fit_window`]. `None`: the window is the layout
+    /// × the UI scale.
+    fit: Option<Fit>,
+    /// The display's scale factor (window pixels to device pixels).
+    pub display_scale: f32,
     /// Last left press (control, time) for double clicks.
     last_press: Option<(Vec<usize>, std::time::Instant)>,
     /// Where the current left press started (for drag and drop).
@@ -293,6 +309,8 @@ impl App {
             mouse: (0.0, 0.0),
             mods: Mods::default(),
             ui_scale: 1.0,
+            fit: None,
+            display_scale: 1.0,
             last_press: None,
             press_at: (0.0, 0.0),
             dragging: false,
@@ -341,6 +359,71 @@ impl App {
 
     pub fn size(&self) -> (i32, i32) {
         (self.root.rect.w, self.root.rect.h)
+    }
+
+    /// The window has this size (window pixels), chosen by the user: the
+    /// layout keeps its own and is drawn as large as fits, centred.
+    pub fn set_fit_window(&mut self, w: u32, h: u32) {
+        let fit = Fit { window: (w.max(1), h.max(1)), plain: (w, h) == self.plain_window(), ui_scale: self.ui_scale };
+        if self.fit.as_ref() != Some(&fit) {
+            self.fit = Some(fit);
+            self.dirty = true;
+        }
+    }
+
+    /// The layout × the UI scale.
+    fn plain_window(&self) -> (u32, u32) {
+        let (w, h) = self.size();
+        let ui = self.ui_scale.max(0.25);
+        ((w as f32 * ui).round() as u32, (h as f32 * ui).round() as u32)
+    }
+
+    /// The size the window is to have (window pixels). A fitted window
+    /// follows a new UI scale, and a new layout as long as the user has not
+    /// sized it.
+    pub fn window_size(&mut self) -> (u32, u32) {
+        let plain = self.plain_window();
+        match &mut self.fit {
+            None => plain,
+            Some(f) => {
+                if f.plain || f.ui_scale != self.ui_scale {
+                    *f = Fit { window: plain, plain: true, ui_scale: self.ui_scale };
+                }
+                f.window
+            }
+        }
+    }
+
+    /// The window took this size (window pixels): the layout follows, unless
+    /// it is fixed and fitted.
+    pub fn window_resized(&mut self, w: f64, h: f64) {
+        if self.fit.is_some() {
+            self.set_fit_window(w.round() as u32, h.round() as u32);
+        } else {
+            let ui = self.ui_scale.max(0.25) as f64;
+            self.resize((w / ui).round() as i32, (h / ui).round() as i32);
+        }
+        self.dirty = true;
+    }
+
+    /// The window's size is the user's (see [`App::set_fit_window`]).
+    pub fn window_sized_by_user(&self) -> Option<(u32, u32)> {
+        self.fit.as_ref().filter(|f| !f.plain).map(|f| f.window)
+    }
+
+    /// Where the window shows the layout: its scale (window pixels per
+    /// layout pixel) and top-left corner. A fitted scale is a multiple of
+    /// 1/16 in device pixels, so partial repaints have whole device pixels
+    /// to start on ([`crate::device_grid`]).
+    pub fn view(&self) -> (f32, f32, f32) {
+        let ui = self.ui_scale.max(0.25);
+        let Some(f) = self.fit.as_ref().filter(|f| !f.plain) else { return (ui, 0.0, 0.0) };
+        let (w, h) = self.size();
+        let (ww, wh) = (f.window.0 as f32, f.window.1 as f32);
+        let d = self.display_scale.max(0.25);
+        let device = (ww / w.max(1) as f32).min(wh / h.max(1) as f32) * d;
+        let scale = ((device * 16.0).floor() / 16.0).max(0.25) / d;
+        (scale, ((ww - w as f32 * scale) / 2.0).max(0.0), ((wh - h as f32 * scale) / 2.0).max(0.0))
     }
 
     pub fn resize(&mut self, w: i32, h: i32) {
@@ -2521,6 +2604,50 @@ pub fn stock_interactive(class: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn fixed_layout() -> App {
+        let skin = Skin { dir: "/nonexistent".into(), ours: "/nonexistent".into(), theme: String::new(), styles: crate::style::StyleSheet::new(), cache: Default::default() };
+        App::new(skin, Ctrl { class: "root".into(), rect: crate::ctrl::Rect::new(0, 0, 1000, 500), visible: true, enabled: true, ..Ctrl::default() })
+    }
+
+    /// Dreist #67: an editor with one fixed layout fills the window the
+    /// user sized, in proportion and centred.
+    #[test]
+    fn a_fixed_layout_fits_the_window() {
+        let mut app = fixed_layout();
+        app.ui_scale = 1.1;
+        assert_eq!(app.view(), (1.1, 0.0, 0.0));
+        app.set_fit_window(1100, 550);
+        assert_eq!(app.view(), (1.1, 0.0, 0.0), "the window's own size keeps the UI scale as it is");
+        assert_eq!(app.window_sized_by_user(), None);
+        app.set_fit_window(2000, 1200);
+        assert_eq!(app.view(), (2.0, 0.0, 100.0));
+        assert_eq!(app.window_sized_by_user(), Some((2000, 1200)));
+        app.set_fit_window(800, 250);
+        assert_eq!(app.view(), (0.5, 150.0, 0.0));
+        // 1.55 is drawn at 1.5, a scale partial repaints are exact at.
+        app.set_fit_window(1550, 900);
+        assert_eq!(app.view(), (1.5, 25.0, 75.0));
+        app.display_scale = 1.5;
+        let (scale, ..) = app.view();
+        assert!(crate::device_grid(scale * 1.5).is_some() && scale <= 1.55 && scale > 1.5, "{scale}");
+    }
+
+    #[test]
+    fn a_fitted_window_follows_the_layout_until_the_user_sizes_it() {
+        let mut app = fixed_layout();
+        assert_eq!(app.window_size(), (1000, 500));
+        app.set_fit_window(1000, 500);
+        app.resize(700, 500);
+        assert_eq!(app.window_size(), (700, 500));
+        app.set_fit_window(1400, 1200);
+        app.resize(1000, 500);
+        assert_eq!(app.window_size(), (1400, 1200), "the user's size stays");
+        assert_eq!(app.view(), (1.375, 12.5, 256.25));
+        app.ui_scale = 1.5;
+        assert_eq!(app.window_size(), (1500, 750), "a new UI scale sizes the window");
+        assert_eq!(app.view(), (1.5, 0.0, 0.0));
+    }
 
     /// A press picks the nearer handle of a range slider; the drag moves
     /// only that one and keeps it on its side of the other.

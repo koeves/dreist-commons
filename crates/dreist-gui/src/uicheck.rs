@@ -119,7 +119,7 @@ impl<S: Subject> Driver<S> {
     }
 
     fn scale_now(&mut self) -> f32 {
-        self.scale * self.s.app().ui_scale.max(0.25)
+        self.scale * self.s.app().view().0
     }
 
     fn send(&mut self, events: Vec<UiEvent>) {

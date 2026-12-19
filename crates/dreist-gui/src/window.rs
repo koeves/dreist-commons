@@ -208,14 +208,42 @@ impl FrameStats {
     }
 }
 
+/// Where a frame goes in the window's buffer (device pixels).
+struct Placement {
+    window: (usize, usize),
+    left: usize,
+    top: usize,
+}
+
+impl Placement {
+    /// `window` is the size the user gave the window (window pixels), with
+    /// the frame's corner at `corner`; without one the window is the frame.
+    fn new(frame: (usize, usize), window: Option<(u32, u32)>, scale: f32, corner: (f32, f32)) -> Self {
+        let Some((w, h)) = window else { return Placement { window: frame, left: 0, top: 0 } };
+        let px = |v: f32| (v * scale).round() as usize;
+        let window = (px(w as f32).max(frame.0), px(h as f32).max(frame.1));
+        Placement { window, left: px(corner.0).min(window.0 - frame.0), top: px(corner.1).min(window.1 - frame.1) }
+    }
+
+    /// The buffer index of the frame's pixel.
+    fn at(&self, x: usize, y: usize) -> usize {
+        (y + self.top) * self.window.0 + x + self.left
+    }
+}
+
 impl<T: WindowApp> Handler<T> {
+    /// A window position in layout coordinates.
+    fn layout_pos(&mut self, p: baseview::Point) -> (f32, f32) {
+        let (scale, left, top) = self.app.app().view();
+        ((p.x as f32 - left) / scale, (p.y as f32 - top) / scale)
+    }
+
     fn frame(&mut self, window: &mut Window) {
         self.app.frame();
         // Live UI scale changes ([re:2fbdeb] + host resize).
         if std::mem::take(&mut self.app.app().resize_request) {
-            let (w, h) = self.app.app().size();
-            let ui = self.app.app().ui_scale.max(0.25) as f64;
-            window.resize(Size::new(w as f64 * ui, h as f64 * ui));
+            let (w, h) = self.app.app().window_size();
+            window.resize(Size::new(w as f64, h as f64));
             self.app.app().dirty = true;
             self.stats.resizes += 1;
             self.input = true;
@@ -244,7 +272,8 @@ impl<T: WindowApp> Handler<T> {
         self.input = false;
         self.drawn_at = std::time::Instant::now();
         let drawn_at = self.drawn_at;
-        let ui = self.app.app().ui_scale.max(0.25);
+        let (ui, left, top) = self.app.app().view();
+        let window = self.app.app().window_sized_by_user();
         self.app.render(scale * ui);
         // The device pixels the frame changed, when not all of them (every
         // pixel a rectangle touches, at fractional scales).
@@ -262,7 +291,11 @@ impl<T: WindowApp> Handler<T> {
         if let Ok(p) = std::env::var("DREIST_GUI_DUMP") {
             let _ = pm.save_png(p);
         }
-        let (w, h) = (pm.width(), pm.height());
+        // The frame's place in the window: all of it, or centred in one the
+        // user sized.
+        let frame = (pm.width() as usize, pm.height() as usize);
+        let place = Placement::new(frame, window, scale, (left, top));
+        let (w, h) = (place.window.0 as u32, place.window.1 as u32);
         let (Some(nw), Some(nh)) = (NonZeroU32::new(w), NonZeroU32::new(h)) else { return };
         if surface.resize(nw, nh).is_err() {
             return;
@@ -284,16 +317,15 @@ impl<T: WindowApp> Handler<T> {
         let partial = damage.filter(|_| buf.age() == 1 && self.physical == (w, h));
         match partial {
             Some(rects) => {
-                let stride = w as usize;
                 let mut sent = Vec::with_capacity(rects.len());
                 for &(x, y, rw, rh) in &rects {
                     let (x, rw) = (x as usize, rw as usize);
                     for row in y as usize..(y + rh) as usize {
-                        let o = row * stride + x;
-                        convert(&mut buf[o..o + rw], &pm.data()[o * 4..(o + rw) * 4]);
+                        let (from, to) = (row * frame.0 + x, place.at(x, row));
+                        convert(&mut buf[to..to + rw], &pm.data()[from * 4..(from + rw) * 4]);
                     }
                     if let (Some(rw), Some(rh)) = (NonZeroU32::new(rw as u32), NonZeroU32::new(rh)) {
-                        sent.push(softbuffer::Rect { x: x as u32, y, width: rw, height: rh });
+                        sent.push(softbuffer::Rect { x: x as u32 + place.left as u32, y: y + place.top as u32, width: rw, height: rh });
                     }
                 }
                 if !sent.is_empty() {
@@ -301,7 +333,15 @@ impl<T: WindowApp> Handler<T> {
                 }
             }
             None => {
-                convert(&mut buf, pm.data());
+                if place.window == frame {
+                    convert(&mut buf, pm.data());
+                } else {
+                    buf.fill(0xff00_0000);
+                    for (row, line) in pm.data().chunks_exact(frame.0 * 4).enumerate() {
+                        let to = place.at(0, row);
+                        convert(&mut buf[to..to + frame.0], line);
+                    }
+                }
                 let _ = buf.present();
                 self.full_cost = drawn_at.elapsed();
             }
@@ -450,8 +490,8 @@ impl<T: WindowApp> WindowHandler for Handler<T> {
         }
         match event {
             Event::Mouse(MouseEvent::CursorMoved { position, .. }) => {
-                let ui = self.app.app().ui_scale.max(0.25);
-                let ev = self.app.app().mouse_move(position.x as f32 / ui, position.y as f32 / ui);
+                let (x, y) = self.layout_pos(position);
+                let ev = self.app.app().mouse_move(x, y);
                 self.dispatch(ev);
                 self.tooltip();
                 // A drag left the window with files to give: the OS drag.
@@ -502,16 +542,16 @@ impl<T: WindowApp> WindowHandler for Handler<T> {
             }
             Event::Mouse(MouseEvent::DragEntered { position, data, .. } | MouseEvent::DragMoved { position, data, .. }) => {
                 let baseview::DropData::Files(files) = data else { return EventStatus::Ignored };
-                let ui = self.app.app().ui_scale.max(0.25);
-                let ev = self.app.app().files(position.x as f32 / ui, position.y as f32 / ui, files, false);
+                let (x, y) = self.layout_pos(position);
+                let ev = self.app.app().files(x, y, files, false);
                 self.dispatch(ev);
                 self.apply_cursor(window);
                 return EventStatus::AcceptDrop(baseview::DropEffect::Copy);
             }
             Event::Mouse(MouseEvent::DragDropped { position, data, .. }) => {
                 let baseview::DropData::Files(files) = data else { return EventStatus::Ignored };
-                let ui = self.app.app().ui_scale.max(0.25);
-                let ev = self.app.app().files(position.x as f32 / ui, position.y as f32 / ui, files, true);
+                let (x, y) = self.layout_pos(position);
+                let ev = self.app.app().files(x, y, files, true);
                 self.dispatch(ev);
                 self.app.app().cursor = crate::cursor::Cursor::Arrow;
                 self.apply_cursor(window);
@@ -521,9 +561,8 @@ impl<T: WindowApp> WindowHandler for Handler<T> {
                 self.scale = info.scale();
                 let l = info.logical_size();
                 let app = self.app.app();
-                let ui = app.ui_scale.max(0.25) as f64;
-                app.resize((l.width / ui).round() as i32, (l.height / ui).round() as i32);
-                app.dirty = true;
+                app.display_scale = self.scale as f32;
+                app.window_resized(l.width, l.height);
             }
             // Windows lost the window's pixels (shown, uncovered): only a full
             // frame puts them all back.
@@ -674,9 +713,8 @@ impl<T: WindowApp> Handler<T> {
 }
 
 fn options<T: WindowApp>(app: &mut T, title: &str, scale: WindowScalePolicy) -> WindowOpenOptions {
-    let (w, h) = app.app().size();
-    let ui = app.app().ui_scale.max(0.25) as f64;
-    WindowOpenOptions { title: title.into(), size: Size::new(w as f64 * ui, h as f64 * ui), min_size: None, scale, gl_config: None }
+    let (w, h) = app.app().window_size();
+    WindowOpenOptions { title: title.into(), size: Size::new(w as f64, h as f64), min_size: None, scale, gl_config: None }
 }
 
 fn build<T: WindowApp>(app: T) -> impl FnOnce(&mut Window) -> Handler<T> + Send + 'static {
@@ -737,6 +775,17 @@ pub fn open_blocking<T: WindowApp>(mut app: T, title: &str) {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn a_frame_is_centred_in_a_window_the_user_sized() {
+        let p = Placement::new((200, 100), None, 2.0, (0.0, 0.0));
+        assert_eq!((p.window, p.left, p.top, p.at(3, 2)), ((200, 100), 0, 0, 403));
+        let p = Placement::new((200, 100), Some((150, 50)), 2.0, (25.0, 0.0));
+        assert_eq!((p.window, p.left, p.top, p.at(3, 2)), ((300, 100), 50, 0, 653));
+        // Rounding never puts the frame past the window's edge.
+        let p = Placement::new((201, 101), Some((134, 67)), 1.5, (0.4, 0.4));
+        assert!(p.left + 201 <= p.window.0 && p.top + 101 <= p.window.1);
+    }
 
     #[test]
     fn shortcut_modifier_is_command_on_macos_and_ctrl_elsewhere() {
