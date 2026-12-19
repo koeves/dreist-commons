@@ -98,6 +98,7 @@ fn main() {
     let window_open_options = WindowOpenOptions {
         title: "Femtovg on Baseview".into(),
         size: Size::new(512.0, 512.0),
+        min_size: None,
         scale: WindowScalePolicy::SystemScaleFactor,
 
         gl_config: Some(GlConfig { alpha_bits: 8, ..GlConfig::default() }),
