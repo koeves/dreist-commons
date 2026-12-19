@@ -393,6 +393,7 @@ impl<T: WindowApp> Handler<T> {
             }
         }
         keys.set_editing(self.app.app().is_editing());
+        keys.set_list(self.app.app().list_keys());
     }
 
     /// Ask for the tooltip of the control under the pointer.
@@ -406,6 +407,7 @@ impl<T: WindowApp> Handler<T> {
 impl<T: WindowApp> Drop for Handler<T> {
     fn drop(&mut self) {
         self.app.app().host_keys.set_editing(false);
+        self.app.app().host_keys.set_list(false);
     }
 }
 
