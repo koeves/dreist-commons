@@ -368,7 +368,29 @@ impl Ctrl {
             self.layout_splitter();
         } else if (old.w, old.h) != (r.w, r.h) {
             self.auto_resize_children(old, r);
+            self.share_out();
             crate::scroll::refresh(self);
+        }
+    }
+
+    /// A layout box with `optShareOut` gives its children equal shares of
+    /// its length along its axis (`optIsVertical`, default true), the
+    /// spacings (`intIntraSpacing`, default 2, between them) taken off
+    /// first and the remainder left at the end, and all of its width
+    /// across it.
+    fn share_out(&mut self) {
+        if self.class != "CtrlLayoutBox" || !self.attr_bool("optShareOut", false) || self.children.is_empty() {
+            return;
+        }
+        let n = self.children.len() as i32;
+        let gap = self.attr_i32("intIntraSpacing", 2);
+        let [l, t, r, b] = ["intLeftSpacing", "intTopSpacing", "intRightSpacing", "intBottomSpacing"].map(|k| self.attr_i32(k, 0));
+        let (w, h) = (self.rect.w - l - r, self.rect.h - t - b);
+        let vertical = self.attr_bool("optIsVertical", true);
+        let share = ((if vertical { h } else { w } - gap * (n - 1)) / n).max(0);
+        for (i, c) in self.children.iter_mut().enumerate() {
+            let at = i as i32 * (share + gap);
+            c.set_rect(if vertical { Rect::new(l, t + at, w.max(0), share) } else { Rect::new(l + at, t, share, h.max(0)) });
         }
     }
 
@@ -467,6 +489,20 @@ mod tests {
 
     /// The cached attribute hash follows every change made through the
     /// map, in any order, and survives writes of the same value.
+    /// Dreist #270: a sharing layout box widens its children with itself.
+    #[test]
+    fn layout_boxes_share_out_their_width() {
+        let child = || Ctrl { class: "CtrlButton".into(), rect: Rect::new(0, 0, 30, 20), visible: true, ..Ctrl::default() };
+        let mut c = Ctrl { class: "CtrlLayoutBox".into(), rect: Rect::new(0, 0, 94, 20), children: vec![child(), child(), child()], ..Ctrl::default() };
+        c.set_attr("optIsVertical", "false".into());
+        c.set_rect(Rect::new(0, 0, 200, 20));
+        assert_eq!(c.children[2].rect, Rect::new(0, 0, 30, 20), "only boxes that ask for it");
+        c.set_attr("optShareOut", "true".into());
+        c.set_rect(Rect::new(5, 5, 306, 24));
+        let got: Vec<_> = c.children.iter().map(|k| k.rect).collect();
+        assert_eq!(got, [Rect::new(0, 0, 100, 24), Rect::new(102, 0, 100, 24), Rect::new(204, 0, 100, 24)]);
+    }
+
     #[test]
     fn draw_hash_follows_attributes() {
         let mut c = Ctrl::default();

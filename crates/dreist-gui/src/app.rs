@@ -175,6 +175,10 @@ pub struct App {
     /// Keys the plugin host passes to the editor instead of its window
     /// (taken by the window each frame).
     pub host_keys: std::sync::Arc<crate::hostkeys::HostKeys>,
+    /// The overloads of the lists that take the arrow keys, Return and
+    /// Backspace once they are pressed ([`App::list_keys`]).
+    pub key_lists: &'static [&'static str],
+    list_pressed: bool,
     /// The current drag already left the window.
     drag_left: bool,
     /// Menu slider item being dragged.
@@ -240,6 +244,8 @@ pub struct App {
     /// The menu the last frame shows: a change (opened, closed, hovered)
     /// repaints only the menu's rectangles.
     menu_drawn: Option<crate::menu::Menu>,
+    /// When [`App::animate`] last ran, for the menus' arrow rows.
+    menu_tick: Option<std::time::Instant>,
     /// The last frame's pixels under the open menu without it (scale,
     /// root-coordinate rectangle, pixels): a hover redraws the menu over
     /// them instead of the controls beneath.
@@ -298,6 +304,8 @@ impl App {
             dragging: false,
             drag_out: None,
             host_keys: Default::default(),
+            key_lists: &[],
+            list_pressed: false,
             drag_left: false,
             menu_slider: None,
             left_held: false,
@@ -321,6 +329,7 @@ impl App {
             sizer_drag: None,
             tooltip: None,
             menu_drawn: None,
+            menu_tick: None,
             menu_under: None,
         }
     }
@@ -553,8 +562,11 @@ impl App {
         let (ax, ay, aw, ah) = (under.x, under.y, under.w, under.h);
         let w = crate::menu::menu_width(&self.skin.styles, &mut self.fonts, &items, checked, aw as f32);
         let attached = self.ctrl(anchor).is_some_and(|c| c.class == "CtrlPopupButton");
-        let mut m = crate::menu::Menu { anchor: anchor.to_vec(), items, checked, x: ax as f32, y: (ay + ah) as f32, w, hover: None, attached, parents: Vec::new() };
+        let mut m = crate::menu::Menu { anchor: anchor.to_vec(), items, checked, x: ax as f32, y: (ay + ah) as f32, w, hover: None, attached, room: self.root.rect.h as f32, ..Default::default() };
         self.opened_level = 0;
+        if let Some(i) = checked {
+            m.show_item(i);
+        }
         (m.x, m.y) = menu_origin((m.x, m.y), (m.w, m.height()), (self.root.rect.w as f32, self.root.rect.h as f32));
         self.menu = Some(m);
         self.pressed = None;
@@ -574,12 +586,15 @@ impl App {
         if left || x + w > rw {
             x = parent.x + 2.0 - w;
         }
-        let y = parent.y + i as f32 * crate::menu::ITEM_H - 4.0;
+        let y = parent.item_y(i) - 4.0;
         let mut parents = std::mem::take(&mut parent.parents);
         parent.hover = Some(i);
         parents.push(parent);
-        let mut m = crate::menu::Menu { anchor: anchor.to_vec(), items, checked, x, y, w, hover: None, attached: false, parents };
+        let mut m = crate::menu::Menu { anchor: anchor.to_vec(), items, checked, x, y, w, hover: None, attached: false, parents, room: rh, scroll: 0.0 };
         self.opened_level = m.level();
+        if let Some(i) = checked {
+            m.show_item(i);
+        }
         (m.x, m.y) = menu_origin((m.x.max(0.0), m.y.max(0.0)), (m.w, m.height()), (rw, rh));
         self.menu = Some(m);
         self.menu_press = None;
@@ -626,6 +641,39 @@ impl App {
             return Some((m.level(), m.item_at(x, y)));
         }
         (0..m.level()).rev().find(|&l| m.parents[l].contains(x, y)).map(|l| (l, m.parents[l].item_at(x, y)))
+    }
+
+    /// Scroll the menu under the pointer by `by` px ([`crate::menu::Menu::room`]);
+    /// false without such a menu. The sub menus of its items close.
+    fn scroll_menu(&mut self, by: f32) -> bool {
+        let (x, y) = self.mouse;
+        let Some((level, _)) = self.menu_level_at(x, y) else { return false };
+        let Some(m) = self.menu.as_mut() else { return false };
+        let at = if level < m.level() { &mut m.parents[level] } else { &mut *m };
+        if !at.scrolls() {
+            return false;
+        }
+        let to = at.scroll + by;
+        if at.scroll_to(to) {
+            self.close_menus_after(level);
+            self.cascade = None;
+            self.menu_press = None;
+            if let Some(m) = self.menu.as_mut() {
+                m.hover = m.item_at(x, y).filter(|&i| !m.opens_sub(i));
+            }
+        }
+        true
+    }
+
+    /// While the pointer rests on an arrow row of a menu, its items scroll:
+    /// `secs` since the last call.
+    pub(crate) fn scroll_menu_at_arrow(&mut self, secs: f32) {
+        const ROWS_PER_SECOND: f32 = 15.0;
+        let (x, y) = self.mouse;
+        let dir = self.menu.as_ref().and_then(|m| std::iter::once(m).chain(m.parents.iter().rev()).find(|m| m.contains(x, y))).and_then(|m| m.arrow_at(x, y));
+        if let Some(dir) = dir {
+            self.scroll_menu(dir * secs * ROWS_PER_SECOND * crate::menu::ITEM_H);
+        }
     }
 
     /// The level of the menu whose item the last [`UiEvent::MenuSelected`]
@@ -1168,6 +1216,10 @@ impl App {
     /// [`crate::scroll`]) takes it; else steppers and custom controls get
     /// the dominant axis in lines, as [`App::mouse_wheel`].
     pub fn mouse_scroll(&mut self, dx: f32, dy: f32, lines: bool) -> Vec<UiEvent> {
+        // A menu with more items than fit takes the wheel, three rows a line.
+        if self.scroll_menu(if lines { -dy * 3.0 * crate::menu::ITEM_H } else { -dy }) {
+            return Vec::new();
+        }
         let hit = self.hit(self.mouse.0, self.mouse.1);
         if self.v2_controls {
             self.clear_wheel_part();
@@ -1581,8 +1633,18 @@ impl App {
         crate::render::opt_bool(&self.skin.styles, st, c, k, false)
     }
 
+    /// Whether the keys go to a list: the last press was in one of
+    /// [`App::key_lists`] and no text box is being edited.
+    pub fn list_keys(&self) -> bool {
+        self.list_pressed && !self.is_editing()
+    }
+
     fn mouse_down_inner(&mut self, button: MouseButton) -> Vec<UiEvent> {
         let (x, y) = self.mouse;
+        if self.menu.is_none() {
+            let hit = self.hit(x, y);
+            self.list_pressed = (0..=hit.len()).any(|n| self.ctrl(&hit[..n]).is_some_and(|c| self.key_lists.contains(&c.overload.as_str())));
+        }
         if button == MouseButton::Left {
             self.press_at = (x, y);
             self.dragging = false;
@@ -1805,6 +1867,9 @@ impl App {
             t.pending = None;
             let d = t.damage();
             self.invalidate_rect(d);
+        }
+        if let Some(last) = self.menu_tick.replace(now) {
+            self.scroll_menu_at_arrow(now.duration_since(last).as_secs_f32().min(0.1));
         }
         let mut out = self.animate_splits();
         if self.folds.is_empty() {
@@ -2097,6 +2162,10 @@ impl App {
         let parent_path = path[..path.len().saturating_sub(1)].to_vec();
         let v2 = self.v2_controls;
         let Some(c) = self.ctrl_mut(&path) else { return out };
+        // `springTo`: a knob that goes back there when it is let go.
+        if let Some(v) = c.attr("springTo").and_then(|v| v.parse().ok()) {
+            c.value = v;
+        }
         let momentary = c.attr_bool("optIsMomentary", false);
         if matches!(c.class.as_str(), "CtrlButton" | "CtrlPopupButton" | "CtrlDisclosureButton") {
             if momentary {
@@ -2868,6 +2937,38 @@ mod tests {
         app.mouse_up(MouseButton::Left);
     }
 
+    /// A press in a key list gives it the keys until a press elsewhere.
+    #[test]
+    fn a_pressed_list_has_the_keys() {
+        struct T(App, Vec<UiEvent>);
+        impl crate::keys::Target for T {
+            fn app(&mut self) -> &mut App {
+                &mut self.0
+            }
+            fn event(&mut self, ev: &UiEvent) {
+                self.1.push(ev.clone());
+            }
+        }
+        let mut list = v2_ctrl("CtrlPanel", "Files", crate::ctrl::Rect::new(0, 0, 100, 100), 0.0);
+        list.overload = "FileList".into();
+        let mut app = v2_app(vec![list, v2_ctrl("CtrlPanel", "Else", crate::ctrl::Rect::new(100, 0, 100, 100), 0.0)]);
+        app.key_lists = &["FileList"];
+        let mut t = T(app, Vec::new());
+        let back = |t: &mut T| {
+            t.1.clear();
+            crate::keys::key_down(t, &crate::keys::Key::Named("Backspace"), false);
+            t.1.iter().find_map(|e| if let UiEvent::Shortcut { key, .. } = e { Some(key.clone()) } else { None })
+        };
+        assert_eq!(back(&mut t).as_deref(), Some("delete"));
+        for (x, on) in [(50.0, true), (150.0, false), (50.0, true)] {
+            t.0.mouse_move(x, 50.0);
+            t.0.mouse_down(MouseButton::Left);
+            t.0.mouse_up(MouseButton::Left);
+            assert_eq!(t.0.list_keys(), on);
+            assert_eq!(back(&mut t).as_deref(), Some(if on { "backspace" } else { "delete" }));
+        }
+    }
+
     fn v2_app(children: Vec<Ctrl>) -> App {
         let skin = Skin { dir: "/nonexistent".into(), ours: "/nonexistent".into(), theme: String::new(), styles: crate::style::StyleSheet::new(), cache: Default::default() };
         let root = Ctrl { class: "root".into(), rect: crate::ctrl::Rect::new(0, 0, 400, 400), visible: true, enabled: true, children, ..Ctrl::default() };
@@ -2988,6 +3089,22 @@ mod tests {
         app.mods.shift = false;
         assert!(last_value(&app.mouse_down(MouseButton::Left)).is_none());
         app.mouse_up(MouseButton::Left);
+    }
+
+    /// Dreist #268: a `springTo` knob follows the drag, then goes back.
+    #[test]
+    fn spring_knobs_go_back_when_let_go() {
+        let skin = Skin { dir: "/nonexistent".into(), ours: "/nonexistent".into(), theme: String::new(), styles: crate::style::StyleSheet::new(), cache: Default::default() };
+        let mut knob = Ctrl { class: "CtrlKnob".into(), name: "K".into(), rect: crate::ctrl::Rect::new(10, 10, 20, 20), visible: true, enabled: true, value: 0.5, ..Ctrl::default() };
+        knob.set_attr("springTo", "0.5".into());
+        let root = Ctrl { class: "root".into(), rect: crate::ctrl::Rect::new(0, 0, 100, 100), visible: true, enabled: true, children: vec![knob], ..Ctrl::default() };
+        let mut app = App::new(skin, root);
+        app.mouse_move(20.0, 20.0);
+        app.mouse_down(MouseButton::Left);
+        app.mouse_move(20.0, 0.0);
+        assert!((app.root.children[0].value - 0.6).abs() < 1e-4);
+        app.mouse_up(MouseButton::Left);
+        assert_eq!(app.root.children[0].value, 0.5);
     }
 
     #[test]
@@ -3212,6 +3329,78 @@ mod tests {
         assert_eq!(m2.x, p2.x + 2.0 - m2.w, "follows its parent to the left");
         assert_eq!(m2.y + m2.height(), 400.0, "moved up to fit");
         assert!(p.x > p2.x);
+    }
+
+    /// A menu with more items than the window has room for shows what fits
+    /// and scrolls: with the wheel, and while the pointer is over the arrow
+    /// rows at its ends. Picks and sub menus go by the item shown.
+    #[test]
+    fn menus_taller_than_the_window_scroll() {
+        let mut app = v2_app(vec![v2_ctrl("CtrlPanel", "Grid", crate::ctrl::Rect::new(0, 0, 400, 400), 0.0)]);
+        let items = || (0..30).map(|i| if i == 25 { "Sub ▸".to_string() } else { format!("Item {i}") }).collect::<Vec<_>>();
+        app.mouse_move(50.0, 100.0);
+        app.open_menu(&[0], items(), None);
+        let m = app.menu.clone().unwrap();
+        assert_eq!((m.y, m.height()), (0.0, 400.0), "the window's height");
+        assert_eq!(m.item_at(m.x + 5.0, 10.0), Some(0));
+        assert_eq!(m.item_at(m.x + 5.0, 390.0), None, "the arrow row at the bottom");
+        // The wheel: down to the end, no further.
+        app.mouse_move(m.x + 5.0, 200.0);
+        for _ in 0..20 {
+            app.mouse_scroll(0.0, -1.0, true);
+        }
+        let m = app.menu.clone().unwrap();
+        assert_eq!(m.item_at(m.x + 5.0, 10.0), None, "the arrow row at the top");
+        assert_eq!(m.item_at(m.x + 5.0, 390.0), Some(29), "the last item is in reach");
+        assert_eq!(m.hover, m.item_at(m.x + 5.0, 200.0), "the item under the pointer lights");
+        // A sub menu opens beside the item where it is shown.
+        app.mouse_move(m.x + 5.0, 400.0 - 4.5 * 20.0);
+        app.open_menu(&[0], vec!["A".into()], None);
+        let sub = app.menu.clone().unwrap();
+        assert_eq!((sub.level(), sub.y), (1, 400.0 - 5.0 * 20.0 - 4.0));
+        app.escape();
+        // The arrow rows scroll while the pointer rests on them.
+        app.mouse_move(50.0, 100.0);
+        app.open_menu(&[0], items(), None);
+        app.mouse_move(m.x + 5.0, 395.0);
+        app.scroll_menu_at_arrow(0.5);
+        assert!(app.menu.as_ref().unwrap().scroll > 0.0);
+        app.scroll_menu_at_arrow(60.0);
+        assert_eq!(app.menu.as_ref().unwrap().scroll, 200.0, "stops at the end");
+        app.mouse_move(m.x + 5.0, 5.0);
+        app.scroll_menu_at_arrow(60.0);
+        assert_eq!(app.menu.as_ref().unwrap().scroll, 0.0);
+        app.escape();
+        // The checked item is shown at once.
+        app.open_menu(&[0], items(), Some(28));
+        let m = app.menu.clone().unwrap();
+        assert!((0..400).any(|y| m.item_at(m.x + 5.0, y as f32) == Some(28)));
+        app.escape();
+        // A menu that fits has no arrows and leaves the wheel alone.
+        app.mouse_move(50.0, 0.0);
+        app.open_menu(&[0], items()[..20].to_vec(), None);
+        let m = app.menu.clone().unwrap();
+        assert_eq!((m.item_at(m.x + 5.0, 10.0), m.item_at(m.x + 5.0, 390.0)), (Some(0), Some(19)));
+        app.mouse_move(m.x + 5.0, 200.0);
+        app.mouse_scroll(0.0, -1.0, true);
+        assert_eq!(app.menu.as_ref().unwrap().scroll, 0.0);
+    }
+
+    /// Scrolled menus redraw like a complete frame.
+    #[test]
+    fn scrolled_menu_frames_match_full_renders() {
+        let mut app = v2_app(vec![v2_ctrl("CtrlPanel", "Grid", crate::ctrl::Rect::new(0, 0, 400, 400), 0.0)]);
+        app.mouse_move(50.0, 100.0);
+        app.open_menu(&[0], (0..30).map(|i| format!("Item {i}")).collect(), None);
+        for scale in [1.0f32, 1.5] {
+            let _ = app.render_frame_with(scale, None);
+            app.mouse_move(55.0, 200.0);
+            app.mouse_scroll(0.0, -1.0, true);
+            assert!(!app.dirty && app.needs_redraw(), "a scrolled menu redraws");
+            let partial = app.render_frame_with(scale, None).clone();
+            let full = crate::render_full(&app.skin, &mut app.fonts, &app.root, scale, None, app.menu.as_ref(), None, None);
+            assert!(partial.data() == full.data(), "scale {scale}");
+        }
     }
 
     /// [re:9c68e5]: second-generation menu items are picked on the

@@ -2,12 +2,25 @@
 //! a lock) and the editor's copy of it ([`Inbox`]), taken under the lock and
 //! handled after releasing it.
 
+/// The step each track of each engine is on
+/// ([`dreist_engine::Engine::track_steps`]), a fixed block so the audio
+/// thread fills it in place.
+#[derive(Clone, Copy, Debug)]
+pub struct TrackSteps(pub [[u32; dreist_engine::pattern::TRACKS]; 8]);
+
+impl Default for TrackSteps {
+    fn default() -> Self {
+        TrackSteps([[0; dreist_engine::pattern::TRACKS]; 8])
+    }
+}
+
 /// Engine state the GUI displays, refreshed by the audio thread.
 #[derive(Clone, Debug, Default)]
 pub struct UiState {
     pub playing: bool,
     pub tempo: f64,
     pub steps: [Option<u32>; 8],
+    pub track_steps: TrackSteps,
     /// Mini sequencer playing step per transmod slot (−1: none).
     pub seq_steps: Option<[i32; 16]>,
     /// Retriggered transmod sources (bit mask) for the source flashes.
@@ -60,6 +73,7 @@ pub struct Inbox {
     pub playing: bool,
     pub tempo: f64,
     pub steps: [Option<u32>; 8],
+    pub track_steps: TrackSteps,
     pub seq_steps: Option<[i32; 16]>,
     pub mods_triggered: u32,
     pub mod_live: Option<dreist_engine::livemod::LiveSnapshot>,
@@ -88,6 +102,7 @@ impl Inbox {
         self.playing = s.playing;
         self.tempo = s.tempo;
         self.steps = s.steps;
+        self.track_steps = s.track_steps;
         self.seq_steps = s.seq_steps.take();
         self.mods_triggered |= std::mem::take(&mut s.mods_triggered);
         if std::mem::take(&mut s.mod_fresh) {

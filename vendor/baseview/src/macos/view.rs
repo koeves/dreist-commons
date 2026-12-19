@@ -167,6 +167,10 @@ unsafe fn create_view_class() -> &'static Class {
         sel!(windowShouldClose:),
         window_should_close as extern "C" fn(&Object, Sel, id) -> BOOL,
     );
+    class.add_method(
+        sel!(windowDidResize:),
+        window_did_resize as extern "C" fn(&Object, Sel, id),
+    );
     class.add_method(sel!(dealloc), dealloc as extern "C" fn(&mut Object, Sel));
     class.add_method(
         sel!(viewWillMoveToWindow:),
@@ -303,6 +307,23 @@ extern "C" fn window_should_close(this: &Object, _: Sel, _sender: id) -> BOOL {
     state.window_inner.close();
 
     NO
+}
+
+/// Dreist patch: a standalone window resized by its frame, zoomed or put in
+/// full screen. Its content view already has the new size. While the handler
+/// itself resizes the window the event is dropped, see
+/// [`WindowState::trigger_event`].
+extern "C" fn window_did_resize(this: &Object, _: Sel, _: id) {
+    let Some(state) = (unsafe { WindowState::try_from_view(this) }) else { return };
+    let bounds: NSRect = unsafe { msg_send![this, bounds] };
+    let window_info = WindowInfo::from_logical_size(
+        Size::new(bounds.size.width, bounds.size.height),
+        state.window_info.get().scale(),
+    );
+    if window_info.physical_size() != state.window_info.get().physical_size() {
+        state.window_info.set(window_info);
+        state.trigger_event(Event::Window(WindowEvent::Resized(window_info)));
+    }
 }
 
 extern "C" fn dealloc(this: &mut Object, _sel: Sel) {

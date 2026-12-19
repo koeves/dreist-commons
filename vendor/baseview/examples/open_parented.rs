@@ -22,6 +22,7 @@ impl ParentWindowHandler {
         let window_open_options = baseview::WindowOpenOptions {
             title: "baseview child".into(),
             size: baseview::Size::new(256.0, 256.0),
+            min_size: None,
             scale: WindowScalePolicy::SystemScaleFactor,
 
             // TODO: Add an example that uses the OpenGL context
@@ -130,6 +131,7 @@ fn main() {
     let window_open_options = baseview::WindowOpenOptions {
         title: "baseview".into(),
         size: baseview::Size::new(512.0, 512.0),
+        min_size: None,
         scale: WindowScalePolicy::SystemScaleFactor,
 
         // TODO: Add an example that uses the OpenGL context

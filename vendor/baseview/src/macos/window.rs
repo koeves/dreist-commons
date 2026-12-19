@@ -232,10 +232,19 @@ impl<'a> Window<'a> {
                 rect,
                 NSWindowStyleMask::NSTitledWindowMask
                     | NSWindowStyleMask::NSClosableWindowMask
-                    | NSWindowStyleMask::NSMiniaturizableWindowMask,
+                    | NSWindowStyleMask::NSMiniaturizableWindowMask
+                    | if options.min_size.is_some() {
+                        NSWindowStyleMask::NSResizableWindowMask
+                    } else {
+                        NSWindowStyleMask::empty()
+                    },
                 NSBackingStoreBuffered,
                 NO,
             );
+            if let Some(min) = options.min_size {
+                let () =
+                    msg_send![ns_window, setContentMinSize: NSSize::new(min.width, min.height)];
+            }
             if background {
                 ns_window.setFrameOrigin_(NSPoint::new(-30000.0, -30000.0));
             } else {
@@ -368,6 +377,14 @@ impl<'a> Window<'a> {
             if let Some(ns_window) = self.inner.ns_window.get() {
                 unsafe { NSWindow::setContentSize_(ns_window, size) };
             }
+        }
+    }
+
+    /// Dreist patch.
+    pub fn set_min_size(&mut self, size: Size) {
+        if let Some(ns_window) = self.inner.ns_window.get() {
+            let size = NSSize::new(size.width, size.height);
+            let _: () = unsafe { msg_send![ns_window, setContentMinSize: size] };
         }
     }
 

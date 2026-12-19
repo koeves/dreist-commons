@@ -98,6 +98,12 @@ impl<'a> Window<'a> {
         self.window.resize(size);
     }
 
+    /// Dreist patch: a new smallest size for a window opened with
+    /// [`WindowOpenOptions::min_size`]. Other windows ignore it.
+    pub fn set_min_size(&mut self, size: Size) {
+        self.window.set_min_size(size);
+    }
+
     pub fn set_mouse_cursor(&mut self, cursor: MouseCursor) {
         self.window.set_mouse_cursor(cursor);
     }
