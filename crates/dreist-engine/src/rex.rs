@@ -59,6 +59,12 @@ pub fn is_rex(path: &Path) -> bool {
     path.extension().and_then(|e| e.to_str()).is_some_and(|e| ["rcy", "rx2", "rex", "rex2", "rcso", "truncated"].iter().any(|x| x.eq_ignore_ascii_case(e)))
 }
 
+/// A sample the browsers preview, slice and load: an audio file or a REX
+/// loop (decoded through the REX library, [re:c0f57c]).
+pub fn is_sample(path: &Path) -> bool {
+    path.extension().is_some_and(|e| crate::audio::is_supported(&e.to_string_lossy())) || is_rex(path)
+}
+
 /// The file behind a ".truncated" path, and whether it was one.
 pub fn strip_truncated(path: &Path) -> (PathBuf, bool) {
     if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("truncated")) { (path.with_extension(""), true) } else { (path.to_path_buf(), false) }
@@ -396,6 +402,16 @@ pub fn load(path: &Path) -> Option<Composite> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn audio_files_and_rex_loops_are_samples() {
+        for f in ["a.wav", "a.FLAC", "a.rx2", "a.REX"] {
+            assert!(is_sample(Path::new(f)), "{f}");
+        }
+        for f in ["a.gsa", "a.geist", "wav", "a"] {
+            assert!(!is_sample(Path::new(f)), "{f}");
+        }
+    }
 
     #[test]
     #[cfg(not(windows))]
