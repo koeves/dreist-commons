@@ -337,11 +337,13 @@ fn read_and_play_step(
     let graph_v1 = dreist_dsp::rules::get().graph_record_v1;
 
     for k in -1..=1 {
-        // Absolute step index (not wrapped by the pattern length) and pattern step.
-        // 32-bit wrapping as in the original (extreme positions saturate `i0`).
-        let mut abs = i0.wrapping_add(k - 1).wrapping_sub(n);
+        // The step counted from the transport's start, not wrapped by the
+        // pattern (tracks with their own length run on across its loops,
+        // [re:45c2fa]), and the pattern step. 32-bit wrapping as in the
+        // original (extreme positions saturate `i0`), which adds `n` to
+        // negative steps until they are not.
+        let mut abs = i0.wrapping_add(k);
         if abs < 0 {
-            // The original adds `n` until non-negative.
             abs = abs.rem_euclid(n);
         }
         let pstep = i0.wrapping_add(k).rem_euclid(n) as u32;
@@ -543,6 +545,53 @@ mod tests {
         for (t, w) in times.iter().zip(want) {
             assert!((t - w).abs() < 1.01, "{times:?}");
         }
+    }
+
+    /// Each track's step after every sub-block of `bars` runs of a
+    /// 16-step pattern whose track 1 is `len` steps long.
+    fn steps_played(len: u32, bars: usize, start_ppq: f64) -> Vec<(u32, u32)> {
+        let mut p = PatternData::empty();
+        p.tracks[1].length = len;
+        let mut st = EngineState { gate: true, ..EngineState::default() };
+        let (timing, one_shot, links) = (EngineTiming::default(), [true; TRACKS], [[false; TRACKS]; TRACKS]);
+        let pads = PadInfo { one_shot: &one_shot, links: &links };
+        let mut rng = Rng::new(1);
+        let mut seen: Vec<(u32, u32)> = Vec::new();
+        // 120 BPM at 48 kHz: 6000 samples a step, read at each step's middle.
+        for step in 0..bars * 16 {
+            for b in 0..60 {
+                let ppq = start_ppq + (step * 60 + b) as f64 * 100.0 / 24000.0;
+                let clock = Clock { bpm: 120.0, sample_rate: 48000.0, ppq_block: ppq, ppq_now: ppq };
+                process_engine(&mut st, Some(&p), &timing, &clock, 0.0, 100.0, &pads, &mut rng, &mut Vec::new(), &mut Vec::new(), None);
+                if b == 10 {
+                    seen.push((st.current_step[0], st.current_step[1]));
+                }
+            }
+        }
+        seen
+    }
+
+    /// Dreist #267: a track shorter than its pattern runs at its own length
+    /// and keeps running across the pattern's loops.
+    #[test]
+    fn short_tracks_keep_their_own_length_across_loops() {
+        for len in [1, 3, 5, 7, 12, 15] {
+            let got = steps_played(len, 4, 0.0);
+            let want: Vec<(u32, u32)> = (0..64).map(|a| (a % 16, a % len)).collect();
+            assert_eq!(got, want, "a track of {len} steps");
+        }
+    }
+
+    /// The note starts follow the same steps.
+    #[test]
+    fn short_tracks_play_across_loops() {
+        let mut p = PatternData::empty();
+        p.tracks[2].length = 5;
+        p.tracks[2].steps[0] = StepData { on: true, ..StepData::off() };
+        let hits = run(&p, 9000, 32);
+        let steps: Vec<i64> = hits.iter().map(|h| (h.1 / 6000.0).round() as i64).collect();
+        assert_eq!(steps, (0..steps.len() as i64).map(|k| k * 5).collect::<Vec<_>>());
+        assert!(steps.len() > 8, "three loops: {steps:?}");
     }
 
     #[test]

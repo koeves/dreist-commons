@@ -344,7 +344,9 @@ impl Dreist {
                     }
                     return;
                 }
-                let (pat, step) = (eng.state.current_pattern as i32, eng.state.current_limited_step as i32);
+                // The track's own step, where its playhead is.
+                let Some(&step) = eng.state.current_step.get(track as usize) else { return };
+                let (pat, step) = (eng.state.current_pattern as i32, step as i32);
                 let lane = vi(1).max(0);
                 let g = crate::binding::Message::new(id::SET_STEP_GRAPH_STATE, &[e, track, -1, pat, track, step], &[lane as f32, v(0).clamp(0.0, 1.0), 1.0]);
                 self.apply_message(&g);

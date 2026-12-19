@@ -1980,6 +1980,12 @@ impl Dreist {
         (self.playing && eng.state.pattern_power).then_some(eng.state.current_limited_step)
     }
 
+    /// The step each track of engine `e` is on: a track shorter than its
+    /// pattern runs at its own length.
+    pub fn track_steps(&self, e: usize) -> Option<&[u32; TRACKS]> {
+        self.engines.get(e).map(|eng| &eng.state.current_step)
+    }
+
     /// [re:0d0d93].
     pub fn set_note_repeat_sync(&mut self, e: usize, on: bool) {
         if let Some(x) = self.engines.get_mut(e) {
