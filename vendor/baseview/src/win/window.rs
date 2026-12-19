@@ -432,8 +432,12 @@ unsafe fn wnd_proc_inner(
             let mouse_in_window = low_word == HTCLIENT;
             if mouse_in_window {
                 // Here we need to set the cursor back to what the state says, since it can have changed when outside the window
-                let cursor =
-                    LoadCursorW(null_mut(), cursor_to_lpcwstr(window_state.cursor_icon.get()));
+                let cursor = match window_state.image_cursor.get() {
+                    Some(c) => c,
+                    None => {
+                        LoadCursorW(null_mut(), cursor_to_lpcwstr(window_state.cursor_icon.get()))
+                    }
+                };
                 unsafe {
                     SetCursor(cursor);
                 }
@@ -496,6 +500,8 @@ pub(super) struct WindowState {
     mouse_button_counter: Cell<usize>,
     mouse_was_outside_window: RefCell<bool>,
     cursor_icon: Cell<MouseCursor>,
+    /// An image cursor shown in place of `cursor_icon`.
+    image_cursor: Cell<Option<winapi::shared::windef::HCURSOR>>,
     // Initialized late so the `Window` can hold a reference to this `WindowState`
     handler: RefCell<Option<Box<dyn WindowHandler>>>,
     _drop_target: RefCell<Option<Rc<DropTarget>>>,
@@ -731,6 +737,7 @@ impl Window<'_> {
                 mouse_button_counter: Cell::new(0),
                 mouse_was_outside_window: RefCell::new(true),
                 cursor_icon: Cell::new(MouseCursor::Default),
+                image_cursor: Cell::new(None),
                 // The Window refers to this `WindowState`, so this `handler` needs to be
                 // initialized later
                 handler: RefCell::new(None),
@@ -838,7 +845,15 @@ impl Window<'_> {
         self.state.deferred_tasks.borrow_mut().push_back(task);
     }
 
+    pub fn set_image_cursor(&mut self, cursor: super::ImageCursor) {
+        self.state.image_cursor.set(Some(cursor.0));
+        unsafe {
+            SetCursor(cursor.0);
+        }
+    }
+
     pub fn set_mouse_cursor(&mut self, mouse_cursor: MouseCursor) {
+        self.state.image_cursor.set(None);
         self.state.cursor_icon.set(mouse_cursor);
         unsafe {
             let cursor = LoadCursorW(null_mut(), cursor_to_lpcwstr(mouse_cursor));

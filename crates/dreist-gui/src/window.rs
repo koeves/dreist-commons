@@ -663,8 +663,10 @@ impl<T: WindowApp> Handler<T> {
         if want != self.cursor {
             crate::cursor::apply(&want, &dreist_formats::paths::ui_dir().join("Cursors"));
             #[cfg(target_os = "linux")]
-            window.set_mouse_cursor(crate::cursor::x11(&want));
-            #[cfg(not(target_os = "linux"))]
+            window.set_mouse_cursor(crate::cursor::system(&want));
+            #[cfg(target_os = "windows")]
+            crate::cursor::apply_windows(&want, &dreist_formats::paths::ui_dir().join("Cursors"), window);
+            #[cfg(target_os = "macos")]
             let _ = window;
             self.cursor = want;
         }

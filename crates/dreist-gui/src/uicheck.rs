@@ -336,7 +336,8 @@ impl<S: Subject> Driver<S> {
             self.fail(format!("the menu ({label}, ...) at ({}, {}) size {}x{} leaves the {rw}x{rh} window", m.x, m.y, m.w, m.height()), None);
             return;
         }
-        if m.attached {
+        // A popup button's menu, or a sub menu beside the item that opened it.
+        if m.attached || m.level() > 0 {
             return;
         }
         if m.w > MENU_MAX {

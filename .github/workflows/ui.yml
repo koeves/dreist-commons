@@ -2,29 +2,29 @@ name: UI regression
 
 # The apps' UI regression suites (dreist-editor and einst-editor
 # ui_regress: the editor driven by pointer and keys, every frame checked
-# against a complete fresh frame) on each app's dev branch, built against
-# this pull request's commons. Runs on pull requests into dev and main once
-# they are ready for review (not on drafts), and by hand.
+# against a complete fresh frame) on each app's branch of the same name, else
+# its dev branch, built against this pull request's commons. Runs on pull requests into dev and main once
+# they are ready for review (not on drafts). No manual runs: those would
+# write the default branch's cache after running an app branch's code.
 on:
   pull_request:
     branches: [dev, main]
     types: [opened, synchronize, reopened, ready_for_review]
-  workflow_dispatch:
 
 permissions:
   contents: read
 
 # A newer push to the same pull request cancels the older run.
 concurrency:
-  group: ui-${{ github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ui-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
   ui:
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    if: ${{ !github.event.pull_request.draft }}
     strategy:
       fail-fast: false
       matrix:
@@ -36,10 +36,24 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: commons
+      # A commons change that needs a matching app change is tested with the
+      # app's branch of the same name, else with the app's dev.
+      - name: The app branch
+        id: app
+        env:
+          APP: ${{ matrix.app }}
+          BRANCH: ${{ github.head_ref }}
+        run: |
+          ref=dev
+          if git ls-remote --exit-code --heads "https://github.com/koeves/$APP.git" "refs/heads/$BRANCH" >/dev/null; then
+            ref=$BRANCH
+          fi
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+          echo "Testing koeves/$APP at $ref"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: koeves/${{ matrix.app }}
-          ref: dev
+          ref: ${{ steps.app.outputs.ref }}
           path: app
       - name: The app on this commons
         run: rm -rf app/commons && ln -s ../commons app/commons

@@ -430,6 +430,11 @@ pub fn mirror_message(doc: &mut Node, m: &Message) {
                 let n = (vi(0).max(0)) as usize;
                 let (key, name) =
                     if m.kind == id::SET_LAYER_CUT_MODE { ("CutMode", dreist_dsp::voices::CUT_MODE_LABELS[n.min(15)]) } else { ("PlaybackMode", dreist_dsp::voice::PLAYBACK_MODE_LABELS[n.min(3)]) };
+                // A layer no other edit has touched yet gets its node, as
+                // for the layer parameters.
+                if ok(l) {
+                    doc_layer(doc, e as usize, p as usize, l as usize);
+                }
                 let pad = doc_pad(doc, e as usize, p as usize);
                 for c in pad.children.iter_mut().filter(|c| c.class == "Layer") {
                     if ok(l) && c.name.as_deref() != Some(&format!("Layer{l}")) {
@@ -724,5 +729,25 @@ pub fn set_layer_split(layer: &mut Node, s: crate::velsplit::Split) {
     };
     for (k, a) in ATTRS.iter().enumerate() {
         node.set(a, s[k]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Dreist #248: picking a playback or choke mode on a layer that has no
+    /// node yet (a new document) stores it.
+    #[test]
+    fn layer_modes_reach_an_untouched_layer() {
+        let mut doc = Node::new("root", None);
+        mirror_message(&mut doc, &Message::new(id::SET_LAYER_PLAY_MODE, &[0, 2, 1], &[3.0]));
+        mirror_message(&mut doc, &Message::new(id::SET_LAYER_CUT_MODE, &[0, 2, 1], &[1.0]));
+        let layer = doc_layer(&mut doc, 0, 2, 1);
+        assert_eq!(layer.attr("PlaybackMode"), Some(dreist_dsp::voice::PLAYBACK_MODE_LABELS[3]));
+        assert_eq!(layer.attr("CutMode"), Some(dreist_dsp::voices::CUT_MODE_LABELS[1]));
+        // All layers of a pad (layer −1) adds none.
+        mirror_message(&mut doc, &Message::new(id::SET_LAYER_PLAY_MODE, &[1, 0, -1], &[2.0]));
+        assert!(doc_pad(&mut doc, 1, 0).children.iter().all(|c| c.class != "Layer"));
     }
 }

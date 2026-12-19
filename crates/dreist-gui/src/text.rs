@@ -188,25 +188,87 @@ impl Fonts {
         (w, h)
     }
 
-    /// Fit `s` into `width` with "...".
+    /// Fit `s` into `width` as the original does ([re:68b6a0]).
     pub fn shorten(&mut self, spec: &FontSpec, s: &str, width: f32, mode: Shorten) -> String {
         if mode == Shorten::None || width <= 0.0 || self.measure(spec, s).0 <= width {
             return s.to_string();
         }
-        let chars: Vec<char> = s.chars().collect();
-        for keep in (0..chars.len()).rev() {
-            let cand: String = match mode {
-                Shorten::Middle => {
-                    let head = keep.div_ceil(2);
-                    let tail = keep / 2;
-                    chars[..head].iter().chain("...".chars().collect::<Vec<_>>().iter()).chain(chars[chars.len() - tail..].iter()).collect()
+        match mode {
+            Shorten::End => {
+                // Letters dropped one at a time, the first always kept.
+                let mut t: Vec<char> = s.chars().collect();
+                while t.len() >= 2 && self.measure(spec, &t.iter().collect::<String>()).0 > width {
+                    t.pop();
                 }
-                _ => chars[..keep].iter().collect::<String>() + "...",
-            };
-            if self.measure(spec, &cand).0 <= width {
-                return cand;
+                t.into_iter().collect()
+            }
+            Shorten::LessUsed => {
+                // Trimmed, then each group of lower-case letters goes
+                // while the text is still too wide; what is left stays
+                // even when it does not fit.
+                let mut t = s.trim().to_string();
+                for group in ["aeiou", "qxz", "jkvwy", "bfh", "cgmp"] {
+                    if self.measure(spec, &t).0 <= width {
+                        break;
+                    }
+                    t.retain(|c| !group.contains(c));
+                }
+                t
+            }
+            _ => {
+                let chars: Vec<char> = s.chars().collect();
+                for keep in (0..chars.len()).rev() {
+                    let cand: String = match mode {
+                        Shorten::Middle => {
+                            let head = keep.div_ceil(2);
+                            let tail = keep / 2;
+                            chars[..head].iter().chain("...".chars().collect::<Vec<_>>().iter()).chain(chars[chars.len() - tail..].iter()).collect()
+                        }
+                        _ => chars[..keep].iter().collect::<String>() + "...",
+                    };
+                    if self.measure(spec, &cand).0 <= width {
+                        return cand;
+                    }
+                }
+                String::new()
             }
         }
-        String::new()
+    }
+}
+
+#[cfg(test)]
+mod shorten_tests {
+    use super::Fonts;
+    use crate::style::{FontSpec, Shorten};
+
+    /// `s` shortened to the width `room` measures.
+    fn fit(s: &str, room: &str, mode: Shorten) -> String {
+        let mut fonts = Fonts::new(std::path::Path::new("/nonexistent"));
+        let spec = FontSpec { family: "Standard".into(), size: 10.0, bold: false };
+        let w = fonts.measure(&spec, room).0;
+        fonts.shorten(&spec, s, w + 0.01, mode)
+    }
+
+    #[test]
+    fn end_drops_letters_without_an_ellipsis() {
+        assert_eq!(fit("Low Pass", "Low Pa", Shorten::End), "Low Pa");
+        assert_eq!(fit("Reverb", "Reverb", Shorten::End), "Reverb");
+        assert_eq!(fit("Liquify", "L", Shorten::End), "L");
+        assert_eq!(fit("Liquify", ".", Shorten::End), "L", "the first letter always stays");
+    }
+
+    #[test]
+    fn middle_and_ellipsis_keep_their_dots() {
+        assert_eq!(fit("Low Pass", "Low...", Shorten::Ellipsis), "Low...");
+        assert_eq!(fit("Low Pass", "Lo...ss", Shorten::Middle), "Lo...ss");
+        assert_eq!(fit("Low Pass", "Lo", Shorten::None), "Low Pass");
+    }
+
+    #[test]
+    fn less_used_drops_vowels_then_rarer_letters() {
+        assert_eq!(fit(" Low Pass ", "Low Pass", Shorten::LessUsed), "Low Pass", "trimmed first");
+        assert_eq!(fit("Low Pass", "Lw Pss", Shorten::LessUsed), "Lw Pss");
+        assert_eq!(fit("Velocity", "Vlct", Shorten::LessUsed), "Vlct");
+        assert_eq!(fit("Velocity", "V", Shorten::LessUsed), "Vlt", "what is left stays");
     }
 }

@@ -1375,11 +1375,23 @@ impl<'s> Renderer<'s> {
     /// needs, with the selection behind it and the caret as a 1 px line.
     fn edit_text(&self, p: &mut Painter, c: &Ctrl) {
         let (font, x0, w) = edit_layout(self.styles, c);
+        // `optEditInPlace` (a control attribute, opt-in): the text keeps the
+        // control's own colour and, when it fits and the style centres it,
+        // its centred place.
+        let in_place = c.attr_bool("optEditInPlace", false);
+        let st = self.style(c);
+        let ink = if in_place { self.styles.colour(st, "colText", Colour::BLACK) } else { Colour::BLACK };
         let h = c.rect.h as f32;
         let chars = c.text.chars().count();
         let pos = |name: &str| c.attr(name).and_then(|v| v.parse::<usize>().ok()).unwrap_or(chars).min(chars);
         let (caret, anchor) = (pos(crate::edit::CARET), pos(crate::edit::ANCHOR));
-        let scroll = edit_scroll(p.fonts, &font, &c.text, caret, w);
+        let mut scroll = edit_scroll(p.fonts, &font, &c.text, caret, w);
+        if in_place && self.styles.raw(st, "enumTextHorizontalAlign").is_some_and(|a| a.trim() == "center") {
+            let tw = p.text_width(&font, &c.text, 0.0);
+            if tw < w {
+                scroll = -((w - tw) * 0.5).floor();
+            }
+        }
         let mut x_of = |n: usize| x0 + p.text_width(&font, &c.text.chars().take(n).collect::<String>(), 0.0) - scroll;
         let (xc, xa) = (x_of(caret), x_of(anchor));
         let line = p.fonts.measure(&font, "Ag").1.min(h - 2.0).max(1.0);
@@ -1388,8 +1400,8 @@ impl<'s> Renderer<'s> {
         if caret != anchor {
             p.fill_rect(RectF::new(xc.min(xa), y, (xc - xa).abs(), line), std_col("StandardControlHighlight").with_alpha(0.35));
         }
-        p.text(RectF::new(x0 - scroll, 0.0, w + scroll, h), &c.text, Colour::BLACK, &font, crate::style::HAlign::Left, crate::style::VAlign::Center);
-        p.fill_rect(RectF::new(xc.floor(), y, 1.0, line), Colour::BLACK);
+        p.text(RectF::new(x0 - scroll, 0.0, w + scroll.abs(), h), &c.text, ink, &font, crate::style::HAlign::Left, crate::style::VAlign::Center);
+        p.fill_rect(RectF::new(xc.floor(), y, 1.0, line), ink);
         p.pop_clip(prev);
     }
 
@@ -1398,9 +1410,11 @@ impl<'s> Renderer<'s> {
     fn label(&self, p: &mut Painter, c: &Ctrl) {
         self.default_fill(p, c, "colFill", "colBorder", false);
         if c.attr("editing") == Some("true") {
-            let b = Self::bounds(c);
-            p.fill_rect(b, Colour::WHITE);
-            p.stroke_rect(b.inset(0.5), std_col("StandardControlHighlight"), 1.0);
+            if !c.attr_bool("optEditInPlace", false) {
+                let b = Self::bounds(c);
+                p.fill_rect(b, Colour::WHITE);
+                p.stroke_rect(b.inset(0.5), std_col("StandardControlHighlight"), 1.0);
+            }
             self.edit_text(p, c);
             return;
         }
@@ -1970,11 +1984,12 @@ impl<'s> Renderer<'s> {
     /// [re:108df2]: the live modulation mark of a transmod slider, drawn
     /// before the handle: a full-width bar floor(hs / 4) tall from the
     /// handle centre at the live position (`modPosition`, else the base
-    /// value), in colModulationPos. Only on a modulated parameter (the
-    /// original draws it on every slider, where an unplayed layer's mark
-    /// sits at 0 over the strip).
+    /// value), in colModulationPos. Only on a modulated parameter or with
+    /// `liveMark` (a parameter whose live value is its value, such as an
+    /// engine's gain): the original draws it on every slider, where an
+    /// unplayed layer's mark sits at 0 over the strip.
     fn transmod_slider_mark(&self, p: &mut Painter, c: &Ctrl, base: f32, hs: f32) {
-        if !c.attr_bool("modulated", false) {
+        if !c.attr_bool("modulated", false) && !c.attr_bool("liveMark", false) {
             return;
         }
         let st = self.style(c);
@@ -2077,12 +2092,15 @@ impl<'s> Renderer<'s> {
                 p.fill_rect(RectF::new(strip.x, y0.min(y1), sw, (y1 - y0).abs()), depth);
             }
         }
-        if modulated {
+        // The live position, also with `liveMark` (no frame then).
+        if modulated || c.attr_bool("liveMark", false) {
             let pos = c.attr("modPosition").and_then(|v| v.trim().parse::<f32>().ok()).unwrap_or(base);
             let nh = (hs * 0.25).floor().max(2.0);
             let nw = (sw * 0.6).round().max(1.0);
             let col = s.colour(st, "colModulationPos", std_col("Red"));
             p.fill_rect(RectF::new(strip.x + sw - nw, yc(pos) - nh * 0.5, nw, nh), col);
+        }
+        if modulated {
             p.stroke_rect(RectF::new(0.5, 0.5, w - 1.0, h - 1.0), depth, 1.0);
         }
         let x1 = w - 1.0;
@@ -2762,7 +2780,7 @@ impl<'s> Renderer<'s> {
         xs.push(b.w);
         let cell = |p: &mut Painter, i: usize, y: f32, h: f32, t: &str, colour: Colour| {
             let r = RectF::new(xs[i] + 3.0, y, (xs[i + 1] - xs[i] - 6.0).max(0.0), h);
-            let t = p.fonts.shorten(&font, t, r.w, Shorten::End);
+            let t = p.fonts.shorten(&font, t, r.w, Shorten::Ellipsis);
             p.text(r, &t, colour, &font, HAlign::Left, VAlign::Center);
         };
         let col_div = col("colColumnDivider");
@@ -3123,6 +3141,11 @@ mod tests {
         assert_eq!(at(17, 85), vec![255, 0, 0]);
         assert_eq!(at(2, 85), vec![255, 0, 0]);
         assert_ne!(at(17, 80), vec![255, 0, 0]);
+        // `liveMark` alone: the same mark.
+        c.set_attr("modulated", "false".into());
+        c.set_attr("liveMark", "true".into());
+        let live = draw(&s, &c);
+        assert_eq!(live[(85 * 20 + 17) * 4..(85 * 20 + 17) * 4 + 3], [255, 0, 0]);
     }
 
     #[test]
@@ -4096,6 +4119,12 @@ mod tests {
         assert!(!yellow(px(&a, 16, 12, 50)) && !yellow(px(&a, 16, 13, 50)), "not on its inner part");
         assert!(!yellow(px(&a, 16, 2, 49)), "not across the main track");
         assert!(!is_white(px(&a, 16, 13, 50)), "no value line without a selected source");
+        // `liveMark`: the notch without the modulated frame.
+        let mut live = ctrl("CtrlTransmodSlider", "T", 16, 100, &[("liveMark", "true")]);
+        live.value = 0.5;
+        let l = draw(&s, &live);
+        assert!(yellow(px(&l, 16, 14, 50)), "the notch");
+        assert_ne!(px(&l, 16, 15, 10), px(&a, 16, 15, 10), "no frame");
         // Base .2, end .7: yc(.7) = 32, the zone on the strip only.
         let a = draw(&s, &ctrl("CtrlTransmodSlider", "T", 16, 100, &[("editingDepth", "true"), ("baseValue", "0.2"), ("modDepth", "0.5")]));
         assert!(is_red(px(&a, 16, 13, 50)), "the zone on the strip");

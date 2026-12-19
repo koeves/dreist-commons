@@ -172,7 +172,8 @@ pub fn run_export(
             set(&mut |g| g.prompt = Some(q.clone()));
             loop {
                 let (a, abort) = st.lock().map(|g| (g.answer, g.abort)).unwrap_or((Some(false), true));
-                if abort {
+                // Cancel, or the library is about to unload.
+                if abort || dreist_engine::jobs::stopping() {
                     return Err("aborted".to_string());
                 }
                 if a.is_some() {

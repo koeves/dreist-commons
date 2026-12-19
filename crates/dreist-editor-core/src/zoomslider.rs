@@ -8,15 +8,28 @@ pub fn thumb(view: (f32, f32), tw: f32) -> (f32, f32) {
     (view.0 * tw, view.1 * tw)
 }
 
+/// The original's edge zone: within 2 px [re:89f320].
+pub const EDGE_GRAB: f32 = 2.0;
+
+/// The edge zone of a bar that draws 10 px discs on its thumb edges: the
+/// whole disc grabs (Dreist #251; at the strip's ends half the disc lies
+/// outside the control, which left the 2 px zone almost nothing).
+pub const DISC_GRAB: f32 = 5.0;
+
 /// Left press [re:89f320]: 2 left edge, 3 right edge (within 2 px),
 /// 1 inside the thumb.
 pub fn hit(view: (f32, f32), tw: f32, h: f32, x: f32, y: f32) -> Option<u8> {
+    hit_within(view, tw, h, x, y, EDGE_GRAB)
+}
+
+/// [`hit`] with the edges grabbed within `grab` px.
+pub fn hit_within(view: (f32, f32), tw: f32, h: f32, x: f32, y: f32, grab: f32) -> Option<u8> {
     let (tx, thw) = thumb(view, tw);
     if y < 0.0 || y >= h {
         None
-    } else if (x - tx).abs() < 2.0 {
+    } else if (x - tx).abs() < grab {
         Some(2)
-    } else if (x - (tx + thw)).abs() < 2.0 {
+    } else if (x - (tx + thw)).abs() < grab {
         Some(3)
     } else if x >= tx && x < tx + thw {
         Some(1)
@@ -28,8 +41,13 @@ pub fn hit(view: (f32, f32), tw: f32, h: f32, x: f32, y: f32) -> Option<u8> {
 /// [re:632a19] without a press: within
 /// 2 px of a thumb edge the left / right cursor, else the arrow.
 pub fn over_edge(view: (f32, f32), tw: f32, h: f32, x: f32, y: f32) -> bool {
+    over_edge_within(view, tw, h, x, y, EDGE_GRAB)
+}
+
+/// [`over_edge`] with the edges within `grab` px.
+pub fn over_edge_within(view: (f32, f32), tw: f32, h: f32, x: f32, y: f32, grab: f32) -> bool {
     let (tx, thw) = thumb(view, tw);
-    y >= 0.0 && y < h && ((x - tx).abs() < 2.0 || (x - (tx + thw)).abs() < 2.0)
+    y >= 0.0 && y < h && ((x - tx).abs() < grab || (x - (tx + thw)).abs() < grab)
 }
 
 /// The zone drags (centre [re:109246], left
@@ -58,6 +76,14 @@ pub fn drag(view: (f32, f32), tw: f32, mode: u8, last: f32, x: f32, min: f32) ->
 pub fn clamp(view: (f32, f32)) -> (f32, f32) {
     let size = view.1.clamp(1e-6, 1.0);
     (view.0.clamp(0.0, 1.0 - size), size)
+}
+
+/// The view widened to reach `at` (a fraction of the file), within 0..1: a
+/// marker dragged past the display's edge stays in sight.
+pub fn widen((v0, vl): (f32, f32), at: f32) -> (f32, f32) {
+    let at = at.clamp(0.0, 1.0);
+    let (a, b) = (v0.min(at), (v0 + vl).max(at).min(1.0));
+    (a, (b - a).max(vl.min(1.0 - a)))
 }
 
 /// [re:34ae9d]: size / `factor` (at least `track_w /
@@ -104,6 +130,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn widen_reaches_the_marker() {
+        assert_eq!(widen((0.2, 0.3), 0.8), (0.2, 0.6));
+        assert_eq!(widen((0.5, 0.25), 0.1), (0.1, 0.65));
+        assert_eq!(widen((0.5, 0.5), 1.5), (0.5, 0.5));
+    }
+
+    #[test]
     fn zooms() {
         assert_eq!(zoom_in((0.0, 1.0), 2.0, 0.5, 100.0, 1000), (0.25, 0.5));
         let (s, z) = auto_zoom(1, 10001, 1000, 2000).unwrap();
@@ -111,5 +144,16 @@ mod tests {
         assert_eq!(auto_zoom(2, 10001, 0, 2000), Some((0.0, 0.01)));
         assert_eq!(auto_zoom(0, 10001, 0, 2000), None);
         assert_eq!(drag((0.0, 0.5), 100.0, 1, 10.0, 30.0, 0.0), (0.2, 0.5));
+    }
+
+    /// Dreist #251: at full view the disc on the right end grabs 4 px in;
+    /// the original's 2 px zone does not.
+    #[test]
+    fn disc_edges_grab_the_whole_disc() {
+        assert_eq!(hit((0.0, 1.0), 100.0, 20.0, 96.0, 10.0), Some(1));
+        assert_eq!(hit_within((0.0, 1.0), 100.0, 20.0, 96.0, 10.0, DISC_GRAB), Some(3));
+        assert_eq!(hit_within((0.0, 1.0), 100.0, 20.0, 4.0, 10.0, DISC_GRAB), Some(2));
+        assert_eq!(hit_within((0.0, 1.0), 100.0, 20.0, 50.0, 10.0, DISC_GRAB), Some(1));
+        assert!(over_edge_within((0.25, 0.5), 100.0, 20.0, 29.0, 10.0, DISC_GRAB) && !over_edge((0.25, 0.5), 100.0, 20.0, 29.0, 10.0));
     }
 }

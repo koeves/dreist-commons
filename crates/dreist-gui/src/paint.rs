@@ -783,6 +783,21 @@ impl<'a> Painter<'a> {
             return;
         }
         let Some(rect) = tiny_skia::Rect::from_ltrb(l, t, rr, b) else { return };
+        // Opaque on whole device pixels: the pixels themselves (what the
+        // rasterizer gives such a rectangle, without its per-call setup;
+        // slice and grid lines come in the hundreds).
+        if c.a == 255 && [l, t, rr, b].iter().all(|v| v.fract() == 0.0) {
+            debug_assert!(self.record.is_none(), "a recording painter drew");
+            let px = tiny_skia::PremultipliedColorU8::from_rgba(c.r, c.g, c.b, 255).expect("opaque");
+            let (w, hgt) = (self.pm.width() as usize, self.pm.height() as usize);
+            let (x0, x1) = ((l as usize).min(w), (rr as usize).min(w));
+            let (y0, y1) = ((t as usize).min(hgt), (b as usize).min(hgt));
+            let data = self.pm.pixels_mut();
+            for row in y0..y1 {
+                data[row * w + x0..row * w + x1].fill(px);
+            }
+            return;
+        }
         if rr - l < 2.0 || b - t < 2.0 {
             // Thin rectangles: tiny-skia's anti-aliased rect fast path
             // trips on slivers; the path filler draws them the same.

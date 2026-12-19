@@ -3,12 +3,14 @@
 //! menus.
 
 pub mod command;
+pub mod envcurve;
 pub mod fxtext;
 pub mod knob;
 pub mod options;
 pub mod sampling;
 pub mod swing;
 pub mod tabs;
+pub mod templates;
 pub mod timeline;
 pub mod transmodvis;
 pub mod uistate;

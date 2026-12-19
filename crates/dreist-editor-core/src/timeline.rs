@@ -171,6 +171,13 @@ pub fn beat_labels(start_ms: f64, len_ms: f64, tempo: f64) -> (f64, Vec<(i64, St
     (unit, out)
 }
 
+/// Time mode labels as (label ms, position s): the label times count
+/// from the visible start, which is never negative, and each sits that far
+/// after the start marker, so no label reads below zero ([re:741689]).
+pub fn time_marks(start_s: f64, len_s: f64, offset_s: f64) -> Vec<(f64, f64)> {
+    time_labels(start_s.max(0.0) * 1000.0, len_s * 1000.0).into_iter().map(|ms| (ms, ms * 0.001 + offset_s)).collect()
+}
+
 /// Draw the timeline and marker strips. `start_s` / `len_s`: the visible
 /// range; `offset_s`: the start marker (label zero); `x_of`: seconds → x;
 /// `wave_h`: height of the waveform area below [`WAVE_TOP`].
@@ -183,11 +190,11 @@ pub fn draw(p: &mut Painter, s: &StyleSheet, style: &str, w: f32, wave_h: f32, s
     let text = s.colour(style, "colTimelineText", Colour::WHITE);
     let font = s.font_attr(style, "fontTimeline");
     let label = |p: &mut Painter, x: f32, t: &str| p.text(RectF::new(x + 2.0, 1.0, 50.0, STRIP), t, text, &font, HAlign::Left, VAlign::Center);
-    // The range relative to the start marker.
+    // Beats: the range relative to the start marker.
     let (start_ms, len_ms) = ((start_s - offset_s) * 1000.0, len_s * 1000.0);
     if !beats {
-        for ms in time_labels(start_ms, len_ms) {
-            let x = x_of(ms * 0.001 + offset_s);
+        for (ms, at) in time_marks(start_s, len_s, offset_s) {
+            let x = x_of(at);
             if (x as i32) < 0 || x > w {
                 continue;
             }
@@ -215,6 +222,15 @@ pub fn draw(p: &mut Painter, s: &StyleSheet, style: &str, w: f32, wave_h: f32, s
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn time_marks_never_read_below_zero() {
+        // A start marker half a second into a 2 s view: the first label is
+        // zero, at the marker.
+        let m = time_marks(0.0, 2.0, 0.5);
+        assert!(m.iter().all(|&(ms, _)| ms >= 0.0), "{m:?}");
+        assert_eq!(m.first().copied(), Some((0.0, 0.5)));
+    }
+
     use super::*;
 
     #[test]
