@@ -712,13 +712,16 @@ impl Window<'_> {
             };
 
             if !parented {
-                AdjustWindowRectEx(&mut rect, flags, FALSE, 0);
                 // A window takes the process's DPI awareness when it is created, so this has to
                 // come first (Windows 10 and later). A plugin's window lives in the host's process,
                 // whose awareness is the host's to set.
                 SetProcessDpiAwarenessContext(
                     winapi::shared::windef::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE,
                 );
+                // Dreist patch: after the awareness, which the frame's size depends on. On a scaled
+                // display the frame would otherwise count as the smaller one of 96 dpi, and the
+                // contents lose the difference at the bottom.
+                AdjustWindowRectEx(&mut rect, flags, FALSE, 0);
             }
 
             let hwnd = CreateWindowExW(
