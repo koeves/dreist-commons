@@ -143,6 +143,10 @@ pub struct Menu {
     /// each lit on the item whose sub menu is open. Empty for a menu
     /// opened by a control.
     pub parents: Vec<Menu>,
+    /// The height there is for the menu (0: no limit), and how far the
+    /// items are scrolled when they need more.
+    pub room: f32,
+    pub scroll: f32,
 }
 
 impl Menu {
@@ -166,11 +170,60 @@ impl Menu {
         self.items.get(i).is_some_and(|t| is_sub(t))
     }
 
+    /// The height on screen: all items, or the room there is for them.
     pub fn height(&self) -> f32 {
+        if self.scrolls() { self.room } else { self.full_height() }
+    }
+
+    fn full_height(&self) -> f32 {
         if let Some(g) = self.grid() {
             return (g.rows as f32 * PITCH + 2.0).max(ITEM_H);
         }
         self.items.len() as f32 * ITEM_H
+    }
+
+    /// Whether the items need more than the room there is.
+    pub fn scrolls(&self) -> bool {
+        self.room > 0.0 && self.grid().is_none() && self.full_height() > self.room
+    }
+
+    /// Scroll to `to`, within the items; true when that moved them.
+    pub fn scroll_to(&mut self, to: f32) -> bool {
+        let max = if self.scrolls() { self.full_height() - self.room } else { 0.0 };
+        let to = to.clamp(0.0, max);
+        std::mem::replace(&mut self.scroll, to) != to
+    }
+
+    /// Scroll so that item `i` shows between the arrow rows.
+    pub fn show_item(&mut self, i: usize) {
+        let y = i as f32 * ITEM_H;
+        if y - self.scroll + 2.0 * ITEM_H > self.height() {
+            self.scroll_to(y + 2.0 * ITEM_H - self.height());
+        }
+    }
+
+    /// The top of item `i` on screen.
+    pub fn item_y(&self, i: usize) -> f32 {
+        self.y + i as f32 * ITEM_H - self.scroll
+    }
+
+    /// The arrow rows shown over the items, at the top and the bottom: an
+    /// end with more items behind it has one.
+    fn arrows(&self) -> (bool, bool) {
+        let scrolls = self.scrolls();
+        (scrolls && self.scroll > 0.0, scrolls && self.scroll < self.full_height() - self.room)
+    }
+
+    /// The arrow row under (x, y): -1 at the top, 1 at the bottom.
+    pub fn arrow_at(&self, x: f32, y: f32) -> Option<f32> {
+        let (top, bottom) = self.arrows();
+        if !self.contains(x, y) {
+            None
+        } else if top && y < self.y + ITEM_H {
+            Some(-1.0)
+        } else {
+            (bottom && y >= self.y + self.height() - ITEM_H).then_some(1.0)
+        }
     }
 
     fn grid(&self) -> Option<Grid> {
@@ -205,7 +258,10 @@ impl Menu {
                 x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h
             });
         }
-        let i = ((y - self.y) / ITEM_H) as usize;
+        if self.scrolls() && (!self.contains(x, y) || self.arrow_at(x, y).is_some()) {
+            return None;
+        }
+        let i = ((y - self.y + self.scroll) / ITEM_H) as usize;
         (i < self.items.len() && !self.items[i].is_empty() && !is_disabled(&self.items[i])).then_some(i)
     }
 
@@ -267,8 +323,15 @@ impl Menu {
         }
         let tx = self.text_x();
         let sub_x = self.w - (SUB_W + 4.0);
+        // The items scrolled by: only those between the arrow rows.
+        let (top, bottom) = self.arrows();
+        let (y0, y1) = (r.y + if top { ITEM_H } else { 0.0 }, r.y + r.h - if bottom { ITEM_H } else { 0.0 });
+        let clip = self.scrolls().then(|| p.push_clip((r.x + p.tx).floor() as i32, (y0 + p.ty).round() as i32, r.w.ceil() as i32 + 1, (y1 - y0).round() as i32));
         for (i, item) in self.items.iter().enumerate() {
-            let y = self.y + i as f32 * ITEM_H;
+            let y = self.item_y(i);
+            if clip.is_some() && (y + ITEM_H <= y0 || y >= y1) {
+                continue;
+            }
             if item.is_empty() {
                 // Divider: (2, h/2) → (w − 4, h/2).
                 let my = (y + ITEM_H / 2.0).floor() + 0.5;
@@ -329,6 +392,16 @@ impl Menu {
                 let ax = self.x + sub_x;
                 let col = if lit { text } else { arrow };
                 p.fill_polygon(&[(ax + 4.0, y + 4.0), (ax + SUB_W + 4.0 - 8.0, y + ITEM_H / 2.0), (ax + 4.0, y + ITEM_H - 4.0)], col);
+            }
+        }
+        if let Some(c) = clip {
+            p.pop_clip(c);
+        }
+        let cx = (r.x + r.w / 2.0).floor();
+        for (shown, y, up) in [(top, r.y, true), (bottom, r.y + r.h - ITEM_H, false)] {
+            if shown {
+                let (tip, base) = if up { (y + 6.0, y + 14.0) } else { (y + 14.0, y + 6.0) };
+                p.fill_polygon(&[(cx - 7.0, base), (cx + 7.0, base), (cx, tip)], arrow);
             }
         }
         p.stroke_rounded(r.inset(0.5), radius, corners, border, 1.0);
@@ -448,7 +521,7 @@ mod tests {
         let mut colours = vec![None];
         colours.extend((1..64).map(|i| Some(Colour::rgba(i * 4, 0, 0, 255))));
         let item = colour_grid(&colours, 8);
-        let m = Menu { anchor: vec![], items: vec![item], checked: None, x: 100.0, y: 50.0, w: 122.0, hover: None, attached: false, parents: Vec::new() };
+        let m = Menu { anchor: vec![], items: vec![item], checked: None, x: 100.0, y: 50.0, w: 122.0, hover: None, attached: false, ..Menu::default() };
         // 8 rows of 14 px + 2.
         assert_eq!(m.height(), 114.0);
         // Cell 0 at (x + 4, y + 2), 12 × 12, every 14 px.
