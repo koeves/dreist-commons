@@ -1,0 +1,73 @@
+//! The envelope curve the layer wave displays draw.
+
+use dreist_dsp::envelope::{AhrEnvelope, Envelope, EnvelopeParams};
+
+/// Curve points (time in seconds, level) of an envelope run through the
+/// engine's `Envelope` ([re:50f14d] / [re:f00247]: A, D to sustain, then
+/// hold in one-shot modes or sustain until the end marker in gated /
+/// looping modes, then the release), from the start marker `start_t`.
+pub fn points(params: &EnvelopeParams, mode: &str, start_t: f32, end_t: f32) -> Vec<(f32, f32)> {
+    // Length-bound envelope: the AHR envelope laid over the played
+    // part (start..end marker).
+    if mode == "OneShotLengthBound" {
+        let n = 600u32;
+        let mut env = AhrEnvelope::default();
+        env.initialize(params, n, 1, 1.0);
+        env.note_on();
+        let mut buf = vec![0.0f32; n as usize + 1];
+        env.process(&mut buf);
+        let span = (end_t - start_t).max(1e-6);
+        return buf.iter().enumerate().map(|(i, v)| (start_t + span * i as f32 / n as f32, *v)).collect();
+    }
+    let p4 = |x: f32| x * x * x * x;
+    let (a, d, hold, r) = (p4(params.attack) * 10.0, p4(params.decay) * 10.0, p4(params.hold) * 60.0, p4(params.release) * 15.0);
+    let gated = matches!(mode, "Gated" | "Looping");
+    let sustain_end = if gated { (start_t + a + d).max(end_t) - start_t } else { a + d + hold };
+    let total = (sustain_end + r).max(1e-3);
+    // Run the envelope finely enough that its 4-sample minimum attack and
+    // whole-sample segment lengths stay far below a pixel (#197), then keep
+    // about 600 points plus every corner.
+    let steps = 600usize;
+    let sr = (steps as f32 / total).max(1000.0).min(200_000.0 / total);
+    let n = (total * sr).ceil() as usize;
+    let mut env = Envelope::new(sr);
+    env.initialize(params, !gated, 1.0);
+    env.note_on();
+    let mut buf = vec![0.0f32; n + 1];
+    let off = gated.then(|| ((sustain_end * sr).ceil() as usize).clamp(1, n));
+    match off {
+        Some(k) => {
+            env.process(&mut buf[..k]);
+            env.note_off();
+            env.process(&mut buf[k..]);
+        }
+        None => {
+            env.process(&mut buf);
+        }
+    }
+    let ai = (a * sr).floor().max(4.0) as usize;
+    let di = ai + (d * sr).floor() as usize;
+    let corners = [Some(ai), Some(di), (!gated).then(|| (di as f32 + hold * sr).ceil() as usize), off];
+    let stride = (n / steps).max(1);
+    let corner = |i: usize| corners.iter().flatten().any(|&c| i + 1 >= c && i <= c);
+    buf.iter().enumerate().filter(|&(i, _)| i % stride == 0 || i == n || corner(i)).map(|(i, v)| (start_t + i as f32 / sr, *v)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Dreist #197: with a long hold or release the drawn attack still
+    /// peaks where its handle sits.
+    #[test]
+    fn the_attack_peaks_at_its_handle() {
+        for (mode, attack, hold, release) in [("OneShot", 0.3f32, 1.0f32, 0.8f32), ("OneShot", 0.5, 0.9, 1.0), ("Gated", 0.3, 0.0, 1.0), ("OneShot", 0.6, 0.0, 0.0)] {
+            let p = EnvelopeParams { attack, decay: 0.5, sustain: 0.5, hold, release, attack_curve: 0.5, decay_curve: 0.5, release_curve: 0.5 };
+            let pts = points(&p, mode, 1.0, 40.0);
+            let a = attack.powi(4) * 10.0;
+            let peak = pts.iter().find(|p| p.1 >= 1.0).expect("the curve reaches the peak").0 - 1.0;
+            assert!((peak - a).abs() < 0.01, "{mode} attack {attack}: peak at {peak} s, handle at {a} s");
+            assert!(pts.len() < 700, "{}", pts.len());
+        }
+    }
+}

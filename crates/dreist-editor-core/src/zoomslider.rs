@@ -78,6 +78,14 @@ pub fn clamp(view: (f32, f32)) -> (f32, f32) {
     (view.0.clamp(0.0, 1.0 - size), size)
 }
 
+/// The view widened to reach `at` (a fraction of the file), within 0..1: a
+/// marker dragged past the display's edge stays in sight.
+pub fn widen((v0, vl): (f32, f32), at: f32) -> (f32, f32) {
+    let at = at.clamp(0.0, 1.0);
+    let (a, b) = (v0.min(at), (v0 + vl).max(at).min(1.0));
+    (a, (b - a).max(vl.min(1.0 - a)))
+}
+
 /// [re:34ae9d]: size / `factor` (at least `track_w /
 /// frames`), the start moving by (old − new)·`centre`.
 pub fn zoom_in(view: (f32, f32), factor: f32, centre: f32, track_w: f32, frames: u32) -> (f32, f32) {
@@ -120,6 +128,13 @@ pub fn auto_zoom(mode: i64, frames: u32, start: u32, end: u32) -> Option<(f32, f
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn widen_reaches_the_marker() {
+        assert_eq!(widen((0.2, 0.3), 0.8), (0.2, 0.6));
+        assert_eq!(widen((0.5, 0.25), 0.1), (0.1, 0.65));
+        assert_eq!(widen((0.5, 0.5), 1.5), (0.5, 0.5));
+    }
 
     #[test]
     fn zooms() {
