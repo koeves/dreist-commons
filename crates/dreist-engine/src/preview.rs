@@ -26,6 +26,13 @@ fn stamp(path: &Path) -> Stamp {
     Some((m.len(), m.modified().ok()?))
 }
 
+/// What a preview of `path` decodes: a REX loop with its slices in time
+/// (".truncated", see [`crate::rex`]), as the original previews it
+/// ([re:8e7ba7]).
+fn source(path: &Path) -> PathBuf {
+    if crate::rex::is_rex(path) && !crate::rex::strip_truncated(path).1 { PathBuf::from(format!("{}.truncated", path.display())) } else { path.to_path_buf() }
+}
+
 fn bytes(d: &SampleData) -> usize {
     (d.left.len() + d.right.as_ref().map_or(0, Vec::len)) * std::mem::size_of::<f32>()
 }
@@ -109,7 +116,7 @@ fn worker(shared: Arc<Shared>) {
         };
         let st = stamp(&path);
         let stale = || shared.latest.load(Ordering::Acquire) != n;
-        let data = crate::audio::load_unless(&path, &stale).ok().map(Arc::new);
+        let data = crate::audio::load_unless(&source(&path), &stale).ok().map(Arc::new);
         if stale() {
             continue;
         }
@@ -162,7 +169,7 @@ impl PreviewLoader {
             if crate::jobs::spawn("preview-decode", move || worker(shared)).is_err() {
                 // No thread: decode here.
                 let st = stamp(path);
-                let d = crate::audio::load(path).ok().map(Arc::new)?;
+                let d = crate::audio::load(&source(path)).ok().map(Arc::new)?;
                 self.shared.cache().insert(path.to_owned(), st, d.clone());
                 return Some(d);
             }
@@ -347,5 +354,20 @@ mod tests {
         let mut l = PreviewLoader::default();
         assert!(l.request(Path::new("/nonexistent/x.wav"), Duration::from_secs(10)).is_none());
         assert!(!l.is_pending());
+    }
+
+    /// A REX loop previews as loading it onto a pad plays it: the slices at
+    /// their musical positions, not end to end.
+    #[test]
+    fn rex_loops_preview_in_time() {
+        assert_eq!(source(Path::new("/l/a.rx2")), Path::new("/l/a.rx2.truncated"));
+        assert_eq!(source(Path::new("/l/a.rx2.truncated")), Path::new("/l/a.rx2.truncated"));
+        assert_eq!(source(Path::new("/l/a.wav")), Path::new("/l/a.wav"));
+        let home = std::env::var("HOME").unwrap_or_default();
+        let f = Path::new(&home).join(dreist_formats::legacy::LITE_FACTORY).join("Loops/Breaks/130 Whitekit 03 KS.rx2");
+        let Some(rex) = f.exists().then(|| crate::rex::decode(&f)).flatten() else { return };
+        let d = PreviewLoader::default().request(&f, Duration::from_secs(30)).expect("decodes");
+        let secs = rex.ppq_length as f64 / 15360.0 * 60.0 / (rex.original_tempo as f64 * 0.001);
+        assert!((d.left.len() as f64 / 44100.0 - secs).abs() < 0.01, "{} frames, the loop lasts {secs} s", d.left.len());
     }
 }
