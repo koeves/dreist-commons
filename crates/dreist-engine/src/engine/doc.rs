@@ -395,7 +395,7 @@ pub fn mirror_message(doc: &mut Node, m: &Message) {
             }
             id::SET_PAD_LAYER_MODE | id::SET_PAD_LAYER_MODE01 if ok(e) && ok(p) => {
                 let n = if m.kind == id::SET_PAD_LAYER_MODE { vi(0) } else { (v(0) * 4.0).round() as i32 };
-                let name = dreist_dsp::voices::LAYER_MODE_NAMES[n.clamp(0, 4) as usize];
+                let name = dreist_dsp::voices::LAYER_MODE_NAMES[n.clamp(0, 5) as usize];
                 doc_pad(doc, e as usize, p as usize).set("PadMode", name);
             }
             id::SET_PAD_LINKAGE if ok(e) && ok(p) && (0..64).contains(&vi(0)) => {
@@ -735,6 +735,32 @@ pub fn set_layer_split(layer: &mut Node, s: crate::velsplit::Split) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Dreist #284: a project without samples plays: its pattern runs and
+    /// its steps can be set.
+    #[test]
+    fn an_empty_project_runs_its_sequencer() {
+        let mut root = Node::new("root", None);
+        root.version = Some(3000);
+        let mut g = crate::Dreist::from_document(&root, std::path::Path::new("."), 44100.0, crate::RenderOptions::default(), &mut Default::default()).unwrap();
+        g.start();
+        let (mut l, mut r) = (vec![0.0; 512], vec![0.0; 512]);
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 0..200 {
+            g.process(&mut l, &mut r);
+            seen.extend(g.current_step(0));
+            assert!(l.iter().chain(&r).all(|v| *v == 0.0));
+        }
+        assert_eq!(seen.len(), 16, "{seen:?}");
+    }
+
+    /// Dreist #285: the mode is stored and read back.
+    #[test]
+    fn the_sixth_layer_mode_is_stored() {
+        let mut doc = Node::new("root", None);
+        mirror_message(&mut doc, &Message::new(id::SET_PAD_LAYER_MODE, &[0, 2], &[5.0]));
+        assert_eq!(doc_pad(&mut doc, 0, 2).attr("PadMode"), Some("Random (avoid previous)"));
+    }
 
     /// Dreist #248: picking a playback or choke mode on a layer that has no
     /// node yet (a new document) stores it.

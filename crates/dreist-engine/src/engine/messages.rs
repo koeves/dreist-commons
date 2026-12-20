@@ -1014,6 +1014,7 @@ fn layer_mode_from_index(n: i32) -> dreist_dsp::voices::LayerMode {
         2 => RoundRobin,
         3 => RoundRobinReset,
         4 => Random,
+        5 => RandomNoRepeat,
         _ => AllLayers,
     }
 }

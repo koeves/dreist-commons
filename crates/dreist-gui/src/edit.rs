@@ -83,9 +83,12 @@ impl Edit {
             return;
         }
         let at = pos.min(chars.len() - 1);
-        let kind = is_word(chars[at]);
-        let lo = (0..at).rev().take_while(|&i| is_word(chars[i]) == kind).last().unwrap_or(at);
-        let hi = (at..chars.len()).take_while(|&i| is_word(chars[i]) == kind).last().unwrap_or(at) + 1;
+        // A decimal point belongs to its number.
+        let digit = |i: usize| chars.get(i).is_some_and(char::is_ascii_digit);
+        let word = |i: usize| is_word(chars[i]) || (chars[i] == '.' && i > 0 && digit(i - 1) && digit(i + 1));
+        let kind = word(at);
+        let lo = (0..at).rev().take_while(|&i| word(i) == kind).last().unwrap_or(at);
+        let hi = (at..chars.len()).take_while(|&i| word(i) == kind).last().unwrap_or(at) + 1;
         self.anchor = lo;
         self.caret = hi;
     }
@@ -273,6 +276,23 @@ mod tests {
         e.select_all(&t);
         assert!(e.delete(&mut t, true));
         assert_eq!((t.as_str(), e.caret), ("", 0));
+    }
+
+    /// Dreist #286: a double click on "2.00" takes the whole number, so
+    /// typing replaces it.
+    #[test]
+    fn word_selection_takes_a_whole_number() {
+        for pos in 0..4 {
+            let (mut e, mut t) = edit("2.00");
+            e.select_word(&t, pos);
+            e.insert(&mut t, "3");
+            assert_eq!(t, "3", "at {pos}");
+        }
+        // A dot that is not inside a number still parts words.
+        let (mut e, mut t) = edit("kick.wav");
+        e.select_word(&t, 1);
+        e.insert(&mut t, "hat");
+        assert_eq!(t, "hat.wav");
     }
 
     #[test]

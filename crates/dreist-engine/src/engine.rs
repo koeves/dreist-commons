@@ -582,6 +582,7 @@ fn layer_mode(s: &str) -> LayerMode {
         "Round robin" => LayerMode::RoundRobin,
         "Round robin reset" => LayerMode::RoundRobinReset,
         "Random" => LayerMode::Random,
+        "Random (avoid previous)" => LayerMode::RandomNoRepeat,
         _ => LayerMode::AllLayers,
     }
 }
@@ -904,11 +905,14 @@ impl Dreist {
         dreist_dsp::analog::warm();
         let engine_nodes: Vec<Option<&dreist_formats::Engine>> = (0..ENGINES).map(|i| project.engines.iter().find(|e| e.index as usize == i)).collect();
         let solo_eng = engine_nodes.iter().flatten().any(|e| e.raw.bool("Solo").unwrap_or(false));
+        let blank = dreist_formats::Engine { index: 0, label: None, pads: Vec::new(), patterns: Vec::new(), raw: Node::new("Engine", None) };
         let engines = engine_nodes
             .iter()
             .map(|e| match e {
                 Some(e) => load_engine(e, samples, sr, solo_eng, cache),
-                None => empty_engine(),
+                // One the document has nothing for yet runs like the others,
+                // without samples.
+                None => load_engine(&blank, samples, sr, solo_eng, cache),
             })
             .collect();
         let aux = (0..4)
@@ -2741,31 +2745,6 @@ fn send(sends: &mut [SendGain; 4], rows: &[Row; 4], m: &[f32; SOURCES], src: [&[
             let [al, ar] = &mut aux[k];
             sends[k].process(param_sum(&rows[k], m), src, [al, ar]);
         }
-    }
-}
-
-fn empty_engine() -> EngineRt {
-    EngineRt {
-        pads: Vec::new(),
-        patterns: Vec::new(),
-        timing: EngineTiming::default(),
-        state: EngineState { pattern_power: false, ..EngineState::default() },
-        gain: [0.0; SOURCES],
-        pan: [0.0; SOURCES],
-        pitch: dreist_dsp::voice::centre_row(),
-        aux: [[0.0; SOURCES]; 4],
-        sends: Default::default(),
-        mix: Mixable::default(),
-        muted: true,
-        fx: FxChain::from_node(None, 48000.0),
-        route: Route::Parent,
-        one_shot: [true; TRACKS],
-        pad_mode: PadMode::Normal,
-        doc_state: (0, false),
-        mute: false,
-        solo: false,
-        links: Box::new([[false; TRACKS]; TRACKS]),
-        dummy: vec![None; TRACKS],
     }
 }
 
