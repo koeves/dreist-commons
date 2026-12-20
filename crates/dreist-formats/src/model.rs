@@ -96,7 +96,10 @@ impl Project {
         Self::from_node(Node::parse(&std::fs::read_to_string(path)?)?)
     }
 
-    pub fn from_node(raw: Node) -> Result<Project, Error> {
+    /// The project in `raw`, its older layers brought up to date
+    /// ([`crate::legacy::upgrade_layers`]).
+    pub fn from_node(mut raw: Node) -> Result<Project, Error> {
+        crate::legacy::upgrade_layers(&mut raw);
         if raw.class != "root" {
             return Err(Error::Structure(format!("expected <root>, found <{}>", raw.class)));
         }
@@ -109,7 +112,8 @@ impl Project {
 
 impl Kit {
     pub fn load(path: &Path) -> Result<Kit, Error> {
-        let raw = Node::parse(&std::fs::read_to_string(path)?)?;
+        let mut raw = Node::parse(&std::fs::read_to_string(path)?)?;
+        crate::legacy::upgrade_layers(&mut raw);
         Ok(Kit { pads: raw.children_of("Pad").map(Pad::from_node).collect(), raw })
     }
 }
