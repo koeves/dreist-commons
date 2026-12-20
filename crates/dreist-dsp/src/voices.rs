@@ -85,7 +85,8 @@ pub fn is_cut(old: Slot, old_mode: CutMode, new: Slot, new_mode: CutMode) -> boo
 }
 
 /// [re:b9e7b0] strings (the `PadMode` attribute).
-pub const LAYER_MODE_NAMES: [&str; 5] = ["All layers", "Velocity split", "Round robin", "Round robin reset", "Random"];
+/// and the one added to them (Dreist #285).
+pub const LAYER_MODE_NAMES: [&str; 6] = ["All layers", "Velocity split", "Round robin", "Round robin reset", "Random", "Random (avoid previous)"];
 
 /// Pad layer mode ([re:b9e7b0]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,6 +96,9 @@ pub enum LayerMode {
     RoundRobin,
     RoundRobinReset,
     Random,
+    /// Random, but never the layer picked last while there is another
+    /// (Dreist #285, not in the original).
+    RandomNoRepeat,
 }
 
 /// A pad layer as [re:f32b6d] sees it.
@@ -153,15 +157,17 @@ impl FromIterator<usize> for Picked {
     }
 }
 
-/// Pad layer selection state (the round-robin cursor).
+/// Pad layer selection state: the round-robin cursor and the layer
+/// `RandomNoRepeat` picked last.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct LayerPicker {
     cursor: i32,
+    last: Option<usize>,
 }
 
 impl LayerPicker {
     pub fn new() -> LayerPicker {
-        LayerPicker { cursor: -1 }
+        LayerPicker { cursor: -1, last: None }
     }
 
     /// [re:f32b6d]. `forced` is the step's ForceLayer lane converted with
@@ -203,6 +209,14 @@ impl LayerPicker {
                     n += 1;
                 }
                 Picked::default()
+            }
+            LayerMode::RandomNoRepeat => {
+                let valid: Picked = (0..8).filter(|&i| layers[i].valid).collect();
+                let fresh: Picked = valid.iter().copied().filter(|&i| Some(i) != self.last).collect();
+                let from = if fresh.is_empty() { valid } else { fresh };
+                let Some(&i) = from.get(((random() * from.len() as f32) as usize).min(from.len().saturating_sub(1))) else { return Picked::default() };
+                self.last = Some(i);
+                Picked::one(i)
             }
         }
     }
@@ -303,6 +317,28 @@ mod tests {
         let rr: Vec<_> = (0..4).map(|_| p.pick(LayerMode::RoundRobin, &layers, 0, -1, false, || 0.0)[0]).collect();
         assert_eq!(rr, vec![0, 1, 3, 0]);
         assert_eq!(p.pick(LayerMode::AllLayers, &layers, 100, 1, false, || 0.0), vec![1]);
+    }
+
+    /// Dreist #285: never the layer before it, every other one in turn.
+    #[test]
+    fn random_avoiding_the_previous_layer() {
+        let l = |valid| LayerSlot { valid, vel_low: 0, vel_high: 127 };
+        let layers = [true, true, false, true, false, false, false, false].map(l);
+        let mut p = LayerPicker::new();
+        let mut seed = 1u32;
+        let mut rand = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 8) as f32 / (1u32 << 24) as f32
+        };
+        let picks: Vec<usize> = (0..300).map(|_| p.pick(LayerMode::RandomNoRepeat, &layers, 100, -1, false, &mut rand)[0]).collect();
+        assert!(picks.windows(2).all(|w| w[0] != w[1]));
+        for k in [0, 1, 3] {
+            assert!((70..130).contains(&picks.iter().filter(|&&p| p == k).count()), "layer {k}");
+        }
+        // One layer plays every time, none plays nothing.
+        let one = [false, true, false, false, false, false, false, false].map(l);
+        assert!((0..3).all(|_| p.pick(LayerMode::RandomNoRepeat, &one, 100, -1, false, &mut rand) == vec![1]));
+        assert!(p.pick(LayerMode::RandomNoRepeat, &[l(false); 8], 100, -1, false, &mut rand).is_empty());
     }
 
     #[test]
