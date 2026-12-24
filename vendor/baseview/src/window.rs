@@ -130,6 +130,19 @@ impl<'a> Window<'a> {
         self.window.focus()
     }
 
+    /// Dreist patch: take the keyboard focus, returning the window that had it (Windows).
+    #[cfg(target_os = "windows")]
+    pub fn take_focus(&mut self) -> isize {
+        self.window.take_focus()
+    }
+
+    /// Dreist patch: give the keyboard focus back to the window `take_focus` returned, if this
+    /// window still has it (Windows).
+    #[cfg(target_os = "windows")]
+    pub fn return_focus(&mut self, to: isize) {
+        self.window.return_focus(to)
+    }
+
     /// If provided, then an OpenGL context will be created for this window. You'll be able to
     /// access this context through [crate::Window::gl_context].
     #[cfg(feature = "opengl")]
