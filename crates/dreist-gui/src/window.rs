@@ -115,6 +115,60 @@ pub fn take_keyboard_focus(on: bool) {
     CLICK_FOCUS.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Dreist #301: what the window does with the keyboard focus as a text
+/// edit starts or ends ([`EditFocus::update`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FocusStep {
+    Keep,
+    /// Take it (Windows), noting the window that had it.
+    Take,
+    /// Give it back to that window.
+    Return(isize),
+}
+
+/// A plugin's editor on Windows gets no keys of its own unless its window
+/// has the keyboard focus, which hosts keep in their own windows (only
+/// some pass keys on, see [`crate::hostkeys`]). While a text box is edited
+/// the window takes the focus and then gives it back, so the host keeps its
+/// shortcuts. Keys that arrive at the window itself then win over the
+/// host's copies of them.
+#[derive(Debug, Default)]
+struct EditFocus {
+    editing: bool,
+    from: Option<isize>,
+    native: bool,
+}
+
+impl EditFocus {
+    /// Each frame: whether a text box is edited, whether the window has
+    /// the focus, and whether it takes the focus on every press anyway
+    /// (the standalone, [`take_keyboard_focus`]).
+    fn update(&mut self, editing: bool, focused: bool, standalone: bool) -> FocusStep {
+        if editing == self.editing {
+            return FocusStep::Keep;
+        }
+        self.editing = editing;
+        self.native = false;
+        if editing { if standalone || focused { FocusStep::Keep } else { FocusStep::Take } } else { self.from.take().map_or(FocusStep::Keep, FocusStep::Return) }
+    }
+
+    /// The window that had the focus before [`FocusStep::Take`].
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn taken(&mut self, from: isize) {
+        self.from = Some(from);
+    }
+
+    /// A key reached the window itself during the edit.
+    fn native_key(&mut self) {
+        self.native = self.editing;
+    }
+
+    /// Whether the keys the host passes still count.
+    fn host_keys_wanted(&self) -> bool {
+        !self.native
+    }
+}
+
 struct Handler<T: WindowApp> {
     app: T,
     surface: Option<softbuffer::Surface<Handles, Handles>>,
@@ -133,6 +187,8 @@ struct Handler<T: WindowApp> {
     input: bool,
     /// What the last full frame took to draw (see [`resize_pace`]).
     full_cost: std::time::Duration,
+    /// The keyboard focus during text edits (#301).
+    edit_focus: EditFocus,
 }
 
 /// The share of a core that frames nobody asked for (meters, playheads,
@@ -385,7 +441,9 @@ impl<T: WindowApp> Handler<T> {
     /// ([`crate::hostkeys`]), and whether it should pass the next ones.
     fn host_keys(&mut self) {
         let keys = self.app.app().host_keys.clone();
-        for key in keys.take() {
+        let taken = keys.take();
+        let wanted = self.edit_focus.host_keys_wanted();
+        for key in taken.into_iter().filter(|_| wanted) {
             if let Some(k) = host_keyboard_event(key) {
                 self.input = true;
                 self.app.app().mods = mods_from(k.modifiers, cfg!(target_os = "macos"));
@@ -394,6 +452,25 @@ impl<T: WindowApp> Handler<T> {
         }
         keys.set_editing(self.app.app().is_editing());
         keys.set_list(self.app.app().list_keys());
+    }
+
+    /// Take or give back the keyboard focus as a text edit starts or ends
+    /// ([`EditFocus`], Windows).
+    fn follow_edit_focus(&mut self, window: &mut Window) {
+        let editing = self.app.app().is_editing();
+        let standalone = CLICK_FOCUS.load(std::sync::atomic::Ordering::Relaxed);
+        match self.edit_focus.update(editing, window.has_focus(), standalone) {
+            FocusStep::Keep => {}
+            #[cfg(windows)]
+            FocusStep::Take => {
+                let from = window.take_focus();
+                self.edit_focus.taken(from);
+            }
+            #[cfg(windows)]
+            FocusStep::Return(to) => window.return_focus(to),
+            #[cfg(not(windows))]
+            FocusStep::Take | FocusStep::Return(_) => {}
+        }
     }
 
     /// Ask for the tooltip of the control under the pointer.
@@ -418,6 +495,7 @@ impl<T: WindowApp> WindowHandler for Handler<T> {
         // the menus ([re:f26c4b]).
         window.set_key_equivalents(self.app.app().is_editing());
         self.host_keys();
+        self.follow_edit_focus(window);
         self.frame(window);
         self.stats.frames += 1;
         self.stats.busy += started.elapsed();
@@ -498,6 +576,7 @@ impl<T: WindowApp> WindowHandler for Handler<T> {
                 self.tooltip();
             }
             Event::Keyboard(k) => {
+                self.edit_focus.native_key();
                 if let Some(status) = self.keyboard(k) {
                     return status;
                 }
@@ -706,6 +785,7 @@ fn build<T: WindowApp>(app: T) -> impl FnOnce(&mut Window) -> Handler<T> + Send 
             drawn_at: std::time::Instant::now(),
             input: true,
             full_cost: std::time::Duration::ZERO,
+            edit_focus: EditFocus::default(),
         }
     }
 }
@@ -739,6 +819,34 @@ pub fn open_blocking<T: WindowApp>(mut app: T, title: &str) {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    /// Dreist #301: a plugin's text box being edited takes the keyboard
+    /// from the host window and gives it back when the edit ends. The
+    /// standalone, which takes it on every press, and a window that has it
+    /// already change nothing.
+    #[test]
+    fn text_edits_take_the_keyboard_and_give_it_back() {
+        let mut f = EditFocus::default();
+        assert_eq!(f.update(false, false, false), FocusStep::Keep);
+        assert_eq!(f.update(true, false, false), FocusStep::Take);
+        f.taken(77);
+        assert_eq!(f.update(true, true, false), FocusStep::Keep);
+        assert_eq!(f.update(false, true, false), FocusStep::Return(77));
+        assert_eq!(f.update(false, true, false), FocusStep::Keep);
+        // Focused already: nothing to give back.
+        assert_eq!(f.update(true, true, false), FocusStep::Keep);
+        assert_eq!(f.update(false, true, false), FocusStep::Keep);
+        // The standalone.
+        assert_eq!(f.update(true, false, true), FocusStep::Keep);
+        // While the window's own keys arrive, the host's copies are dropped.
+        let mut f = EditFocus::default();
+        f.update(true, false, false);
+        assert!(f.host_keys_wanted());
+        f.native_key();
+        assert!(!f.host_keys_wanted());
+        f.update(false, false, false);
+        assert!(f.host_keys_wanted(), "a new edit starts over");
+    }
 
     #[test]
     fn shortcut_modifier_is_command_on_macos_and_ctrl_elsewhere() {
