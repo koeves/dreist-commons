@@ -24,11 +24,12 @@ pub fn points(params: &EnvelopeParams, mode: &str, start_t: f32, end_t: f32) -> 
     let gated = matches!(mode, "Gated" | "Looping");
     let sustain_end = if gated { (start_t + a + d).max(end_t) - start_t } else { a + d + hold };
     let total = (sustain_end + r).max(1e-3);
-    // Run the envelope finely enough that its 4-sample minimum attack and
-    // whole-sample segment lengths stay far below a pixel (#197), then keep
-    // about 600 points plus every corner.
+    // Run the envelope at an engine rate (up to 200 000 samples), so its
+    // 4-sample minimum attack and 32-sample minimum release are as short as
+    // the engine's, also when a short region fills the view (#197, #300,
+    // #303), then keep about 600 points plus every corner.
     let steps = 600usize;
-    let sr = (steps as f32 / total).max(1000.0).min(200_000.0 / total);
+    let sr = 48_000f32.min(200_000.0 / total);
     let n = (total * sr).ceil() as usize;
     let mut env = Envelope::new(sr);
     env.initialize(params, !gated, 1.0);
@@ -45,11 +46,14 @@ pub fn points(params: &EnvelopeParams, mode: &str, start_t: f32, end_t: f32) -> 
             env.process(&mut buf);
         }
     }
-    let ai = (a * sr).floor().max(4.0) as usize;
-    let di = ai + (d * sr).floor() as usize;
+    // The peak sample as the engine reaches it (its sum can reach the peak
+    // a little before the attack's sample count), so it is kept.
+    let ai = (p4(params.attack) * (sr * 10.0)).floor().max(4.0) as usize;
+    let ai = buf.iter().position(|v| *v >= 1.0).unwrap_or(ai);
+    let di = ai + (p4(params.decay) * (sr * 10.0)).floor() as usize;
     let corners = [Some(ai), Some(di), (!gated).then(|| (di as f32 + hold * sr).ceil() as usize), off];
     let stride = (n / steps).max(1);
-    let corner = |i: usize| corners.iter().flatten().any(|&c| i + 1 >= c && i <= c);
+    let corner = |i: usize| corners.iter().flatten().any(|&c| i + 1 >= c && i <= c + 1);
     buf.iter().enumerate().filter(|&(i, _)| i % stride == 0 || i == n || corner(i)).map(|(i, v)| (start_t + i as f32 / sr, *v)).collect()
 }
 
@@ -68,6 +72,23 @@ mod tests {
             let peak = pts.iter().find(|p| p.1 >= 1.0).expect("the curve reaches the peak").0 - 1.0;
             assert!((peak - a).abs() < 0.01, "{mode} attack {attack}: peak at {peak} s, handle at {a} s");
             assert!(pts.len() < 700, "{}", pts.len());
+        }
+    }
+
+    /// Dreist #300, #303: a zero attack (as the slicer sets it) rises
+    /// within the engine's 4 samples, and a minimum release falls within
+    /// its 32 samples, also for a short slice drawn across the whole view.
+    #[test]
+    fn zero_attack_and_release_are_vertical() {
+        for (mode, hold) in [("OneShot", 0.25f32), ("OneShot", 0.6), ("Gated", 0.0)] {
+            let p = EnvelopeParams { attack: 0.0, decay: 0.02, sustain: 1.0, hold, release: 0.001, attack_curve: 0.5, decay_curve: 0.5, release_curve: 0.5 };
+            let pts = points(&p, mode, 0.0, 0.2);
+            let peak = pts.iter().find(|p| p.1 >= 1.0).expect("the curve reaches the peak").0;
+            // At most a fifth of a millisecond: under a pixel at 1000 px for 0.2 s.
+            assert!(peak <= 2e-4, "{mode} hold {hold}: peak at {} ms", peak * 1000.0);
+            let top = pts.iter().rev().find(|p| p.1 >= 1.0).unwrap().0;
+            let end = pts.last().unwrap().0;
+            assert!(end - top <= 2e-3, "{mode} hold {hold}: release takes {} ms", (end - top) * 1000.0);
         }
     }
 }

@@ -515,15 +515,24 @@ impl Dreist {
                     return;
                 }
                 let v = vi(0).max(0) as u32;
-                if let Some(pad) = self.engines.get_mut(e as usize).and_then(|x| x.pads.get_mut(p as usize)) {
-                    for (li, layer) in pad.layers.iter_mut().enumerate() {
-                        if l >= 0 && li != l as usize {
-                            continue;
+                if let Some(eng) = self.engines.get_mut(e as usize) {
+                    if let Some(pad) = eng.pads.get_mut(p as usize) {
+                        for (li, layer) in pad.layers.iter_mut().enumerate() {
+                            if l >= 0 && li != l as usize {
+                                continue;
+                            }
+                            if m.kind == id::SET_LAYER_CUT_MODE {
+                                layer.cut = dreist_dsp::voices::CutMode::from_index(v.min(15));
+                            } else if let Some(t) = &mut layer.template {
+                                t.playback = [PlaybackMode::OneShot, PlaybackMode::OneShotLengthBound, PlaybackMode::Gated, PlaybackMode::Looping][v.min(3) as usize];
+                            }
                         }
-                        if m.kind == id::SET_LAYER_CUT_MODE {
-                            layer.cut = dreist_dsp::voices::CutMode::from_index(v.min(15));
-                        } else if let Some(t) = &mut layer.template {
-                            t.playback = [PlaybackMode::OneShot, PlaybackMode::OneShotLengthBound, PlaybackMode::Gated, PlaybackMode::Looping][v.min(3) as usize];
+                        // The pad is gated while a loaded layer plays Gated or
+                        // Looping, as when the engine is built (#302: steps
+                        // then keep their durations and ties).
+                        let gated = pad.layers.iter().any(|l| l.slot.valid && l.template.as_ref().is_some_and(|t| t.playback as u32 > 1));
+                        if let Some(o) = eng.one_shot.get_mut(p as usize) {
+                            *o = !gated;
                         }
                     }
                 }
@@ -1050,6 +1059,33 @@ mod tests {
         let macros: Vec<_> = g.automation_out.iter().filter(|m| m.kind == id::SET_MACRO_VALUE).collect();
         assert_eq!(macros.len(), 2);
         assert!(macros.iter().any(|m| m.index[0] == 0 && m.value[0] > 0.99));
+    }
+
+    /// Dreist #302: a pad switched to Gated (or Looping) in the editor
+    /// takes durations and ties at once, so a stretched note is one held
+    /// note, and back on One shot it drops them again.
+    #[test]
+    fn a_pad_switched_to_gated_takes_ties() {
+        let Some(mut g) = hollow() else { return };
+        let e = 0usize;
+        let Some(p) = g.engines[e].pads.iter().position(|pad| pad.layers.iter().any(|l| l.template.as_ref().is_some_and(|t| t.playback as u32 <= 1))) else { return };
+        let one_shot_layers = |g: &Dreist| g.engines[e].pads[p].layers.iter().all(|l| l.template.as_ref().is_none_or(|t| t.playback as u32 <= 1));
+        if !one_shot_layers(&g) {
+            return;
+        }
+        assert!(g.engines[e].one_shot[p]);
+        let (mut a, mut b) = (vec![0.0; 64], vec![0.0; 64]);
+        let step = |k: i32, tie: f32| Message::new(id::SET_STEP_ON, &[e as i32, -1, -1, -1, p as i32, k], &[0.8, 1.0, tie]);
+        for (mode, gated) in [(2.0, true), (3.0, true), (0.0, false)] {
+            g.post_message(Message::new(id::SET_LAYER_PLAY_MODE, &[e as i32, p as i32, -1], &[mode]));
+            g.post_message(step(2, 0.0));
+            g.post_message(step(3, 1.0));
+            g.process(&mut a, &mut b);
+            assert_eq!(g.engines[e].one_shot[p], !gated, "mode {mode}");
+            let pat = g.engines[e].state.current_pattern;
+            let tr = &g.engines[e].patterns[pat].tracks[p];
+            assert_eq!(tr.steps[3].tied(), gated, "mode {mode}: step 3 tied");
+        }
     }
 
     #[test]

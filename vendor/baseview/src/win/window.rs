@@ -6,7 +6,7 @@ use winapi::um::ole2::{OleInitialize, RegisterDragDrop, RevokeDragDrop};
 use winapi::um::oleidl::LPDROPTARGET;
 use winapi::um::winuser::{
     AdjustWindowRectEx, BeginPaint, CreateWindowExW, DefWindowProcW, DestroyWindow,
-    DispatchMessageW, EndPaint, GetDpiForWindow, GetFocus, GetMessageW, GetWindowLongPtrW,
+    DispatchMessageW, EndPaint, GetDpiForWindow, GetFocus, IsWindow, GetMessageW, GetWindowLongPtrW,
     LoadCursorW, PostMessageW, RegisterClassW, ReleaseCapture, SetCapture, SetCursor, SetFocus,
     SetProcessDpiAwarenessContext, SetTimer, SetWindowLongPtrW, SetWindowPos, TrackMouseEvent,
     TranslateMessage, UnregisterClassW, CS_OWNDC, GET_XBUTTON_WPARAM, GWLP_USERDATA, HTCLIENT,
@@ -860,6 +860,26 @@ impl Window<'_> {
     pub fn focus(&mut self) {
         unsafe {
             SetFocus(self.state.hwnd);
+        }
+    }
+
+    /// Dreist patch: take the keyboard focus, returning the window that had it.
+    pub fn take_focus(&mut self) -> isize {
+        unsafe {
+            let from = GetFocus();
+            SetFocus(self.state.hwnd);
+            from as isize
+        }
+    }
+
+    /// Dreist patch: give the keyboard focus back to `to` (from `take_focus`) while this window
+    /// still has it.
+    pub fn return_focus(&mut self, to: isize) {
+        unsafe {
+            let to = to as HWND;
+            if GetFocus() == self.state.hwnd && !to.is_null() && IsWindow(to) != 0 {
+                SetFocus(to);
+            }
         }
     }
 
