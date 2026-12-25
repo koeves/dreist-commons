@@ -459,7 +459,9 @@ impl<T: WindowApp> Handler<T> {
     fn follow_edit_focus(&mut self, window: &mut Window) {
         let editing = self.app.app().is_editing();
         let standalone = CLICK_FOCUS.load(std::sync::atomic::Ordering::Relaxed);
-        match self.edit_focus.update(editing, window.has_focus(), standalone) {
+        // Only Windows answers `has_focus` (the X11 window panics on it), and only Windows acts on it.
+        let focused = !cfg!(windows) || window.has_focus();
+        match self.edit_focus.update(editing, focused, standalone) {
             FocusStep::Keep => {}
             #[cfg(windows)]
             FocusStep::Take => {
