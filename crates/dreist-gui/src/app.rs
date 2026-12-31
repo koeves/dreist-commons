@@ -250,6 +250,13 @@ pub struct App {
     /// root-coordinate rectangle, pixels): a hover redraws the menu over
     /// them instead of the controls beneath.
     menu_under: Option<(f32, crate::ctrl::Rect, tiny_skia::Pixmap)>,
+    /// Where sliding controls were and went since the last frame (path,
+    /// root coordinates).
+    slid: Vec<(Vec<usize>, crate::ctrl::Rect)>,
+    /// The frame without the sliding control (its path, the scale), kept
+    /// while nothing else changes: each step of the slide copies these
+    /// pixels back and draws only the control over them.
+    slide_under: Option<(Vec<usize>, f32, tiny_skia::Pixmap)>,
 }
 
 /// Editor open → [re:680872].
@@ -331,6 +338,8 @@ impl App {
             menu_drawn: None,
             menu_tick: None,
             menu_under: None,
+            slid: Vec::new(),
+            slide_under: None,
         }
     }
 
@@ -1850,6 +1859,29 @@ impl App {
         self.dirty = true;
     }
 
+    /// Whether the control at `path` draws over everything else in the
+    /// window, as itself: its top-level panel is the topmost one shown, and
+    /// it and its panels are shown at full alpha, enabled.
+    fn slides_on_top(&self, path: &[usize]) -> bool {
+        if path.is_empty() {
+            return false;
+        }
+        let mut c = &self.root;
+        for &i in path {
+            let Some(k) = c.children.get(i) else { return false };
+            // Siblings draw by zorder, then in order: none after it, and
+            // no panel that draws its children itself.
+            if c.class == "CtrlLabeller" || c.children.iter().enumerate().any(|(j, s)| j != i && s.visible && (s.zorder, j) > (k.zorder, i)) {
+                return false;
+            }
+            if !k.visible || !k.enabled || k.attr_f32("alpha", 1.0) != 1.0 {
+                return false;
+            }
+            c = k;
+        }
+        true
+    }
+
     fn restack_parent(&mut self, path: &[usize]) {
         if let Some(p) = path.split_last().and_then(|(_, p)| self.ctrl_mut(p)) {
             crate::collapse::restack(p);
@@ -1876,14 +1908,20 @@ impl App {
             return out;
         }
         let now = std::time::Instant::now();
+        // A moving control (a sliding dialog) repaints where it was and
+        // where it goes, not the whole window; a fold restacks its
+        // siblings, so the whole window repaints.
+        let mut full = false;
         for a in std::mem::take(&mut self.folds) {
             let t = now.duration_since(a.start).as_secs_f32() * 1000.0 / a.ms;
             let done = t >= 1.0;
             let r = crate::collapse::lerp_rect(a.from, a.to, (a.curve)(t.min(1.0)));
+            let before = self.abs_rect(&a.path);
             let Some(c) = self.ctrl_mut(&a.path) else { continue };
             c.set_rect(r);
             match a.end {
                 crate::collapse::AnimEnd::Fold(iconic) => {
+                    full = true;
                     if done {
                         c.set_attr("iconic", if iconic { "1" } else { "0" }.into());
                         out.push(UiEvent::Collapse { path: a.path.clone(), iconic, end: true });
@@ -1891,6 +1929,9 @@ impl App {
                     self.restack_parent(&a.path);
                 }
                 crate::collapse::AnimEnd::Tag(tag) => {
+                    let after = self.abs_rect(&a.path);
+                    self.slid.push((a.path.clone(), before));
+                    self.slid.push((a.path.clone(), after));
                     if done {
                         out.push(UiEvent::Animated { path: a.path.clone(), tag });
                     }
@@ -1900,7 +1941,9 @@ impl App {
                 self.folds.push(a);
             }
         }
-        self.dirty = true;
+        if full {
+            self.dirty = true;
+        }
         out
     }
 
@@ -2382,7 +2425,7 @@ impl App {
 
     /// Something needs drawing.
     pub fn needs_redraw(&self) -> bool {
-        self.dirty || !self.damage.is_empty() || self.menu != self.menu_drawn
+        self.dirty || !self.damage.is_empty() || !self.slid.is_empty() || self.menu != self.menu_drawn
     }
 
     /// The frame for the window: redrawn completely when `dirty` (or the
@@ -2405,6 +2448,47 @@ impl App {
         // Everything the frame shows differently, for presenting.
         let mut changed = Vec::new();
         let full = self.dirty || !reusable;
+        // A control that only slid: over the kept pixels beneath it.
+        let slid = std::mem::take(&mut self.slid);
+        let path = slid.first().map(|(p, _)| p.clone()).filter(|p| slid.iter().all(|(q, _)| q == p));
+        let over = path.filter(|p| !full && damage.is_empty() && self.menu.is_none() && self.menu_drawn.is_none() && !tip_shown && self.slides_on_top(p));
+        if over.is_none() {
+            self.slide_under = None;
+            damage.extend(slid.iter().map(|(_, r)| *r));
+        }
+        if let (Some(path), Some((_, pm))) = (over, self.frame.as_mut()) {
+            if !matches!(&self.slide_under, Some((p, s, u)) if *p == path && *s == scale && u.width() == w && u.height() == h) {
+                self.slide_under = None;
+                if let Some(mut u) = tiny_skia::Pixmap::new(w, h) {
+                    let root = &mut self.root;
+                    let hide = |root: &mut crate::ctrl::Ctrl, v: bool| {
+                        let mut c = root;
+                        for &i in &path {
+                            c = &mut c.children[i];
+                        }
+                        c.visible = v;
+                    };
+                    hide(root, false);
+                    crate::render_full_into(&self.skin, &mut self.fonts, &self.root, scale, custom, None, None, None, None, &mut u);
+                    hide(&mut self.root, true);
+                    self.slide_under = Some((path.clone(), scale, u));
+                }
+            }
+            if let Some((_, _, under)) = &self.slide_under {
+                let rects = merge_rects(slid.iter().map(|(_, r)| crate::device_aligned(&self.root, scale, *r)).collect());
+                for &r in &rects {
+                    crate::render_slid_over(&self.skin, &mut self.fonts, &self.root, scale, custom, under, pm, &path, r);
+                }
+                changed.extend_from_slice(&rects);
+                repainted = rects;
+                self.frame_damage = Some(changed);
+                if !repainted.is_empty() {
+                    self.refresh_custom_marks(scale, custom, Some(&repainted));
+                }
+                return &self.frame.as_ref().expect("frame").1;
+            }
+            damage.extend(slid.iter().map(|(_, r)| *r));
+        }
         // A code-drawn panel the damage only partly covers repaints whole
         // when its drawing changed since the frame drew it.
         if !full && !damage.is_empty() {
@@ -2706,6 +2790,61 @@ mod tests {
             // Off the items: no highlight.
             let _ = app.mouse_move(m.x - 5.0, m.y - 5.0);
             check(&mut app, "left");
+        }
+    }
+
+    /// A dialog sliding over a shaded window repaints only where it was and
+    /// goes, over the kept pixels beneath it: the same frame as a full
+    /// render at every step, also when something beneath it changes.
+    #[test]
+    fn slide_frames_match_full_renders() {
+        let skin = Skin { dir: "/nonexistent".into(), ours: "/nonexistent".into(), theme: String::new(), styles: crate::style::StyleSheet::new(), cache: Default::default() };
+        let panel = |name: &str, r: crate::ctrl::Rect, col: &str| {
+            let mut c = Ctrl { class: "CtrlPanel".into(), name: name.into(), rect: r, visible: true, enabled: true, ..Ctrl::default() };
+            c.set_attr("fillColour", col.into());
+            c
+        };
+        let mut dialog = panel("Dialog", crate::ctrl::Rect::new(50, 20, 100, 80), "#c0c0c0");
+        dialog.children.push(panel("Field", crate::ctrl::Rect::new(10, 10, 60, 20), "#204080"));
+        let mut shade = panel("Shade", crate::ctrl::Rect::new(0, 0, 200, 160), "#20202080");
+        shade.zorder = 1001;
+        shade.children.push(dialog);
+        let kids = vec![panel("Under", crate::ctrl::Rect::new(10, 30, 120, 90), "#336699"), panel("Beside", crate::ctrl::Rect::new(160, 30, 30, 30), "#996633"), shade];
+        let root = Ctrl { class: "root".into(), rect: crate::ctrl::Rect::new(0, 0, 200, 160), visible: true, enabled: true, children: kids, ..Ctrl::default() };
+        for scale in [1.0f32, 1.5, 2.0] {
+            let mut app = App::new(skin.clone(), root.clone());
+            let _ = app.render_frame_with(scale, None);
+            let path = [2, 0];
+            app.animate_rect(&path, crate::ctrl::Rect::new(50, -80, 100, 80), crate::ctrl::Rect::new(50, 20, 100, 80), 60.0, crate::collapse::exponential, 7);
+            let check = |app: &mut App, what: &str| {
+                let partial = app.render_frame_with(scale, None).clone();
+                let full = crate::render_full(&app.skin, &mut app.fonts, &app.root, scale, None, None, None, None);
+                assert!(partial.data() == full.data(), "scale {scale}: {what}");
+            };
+            check(&mut app, "started");
+            let mut over = 0;
+            for k in 0.. {
+                std::thread::sleep(std::time::Duration::from_millis(8));
+                let ended = app.animate().iter().any(|e| matches!(e, UiEvent::Animated { tag: 7, .. }));
+                assert!(!app.dirty && app.needs_redraw(), "scale {scale}: step {k} repaints a part");
+                if k == 2 {
+                    // Something beneath the shade changes mid-slide.
+                    app.ctrl_mut(&[0]).unwrap().set_attr("fillColour", "#00ff00".into());
+                    let r = app.abs_rect(&[0]);
+                    app.invalidate_rect(r);
+                }
+                check(&mut app, &format!("step {k}"));
+                if app.slide_under.is_some() {
+                    over += 1;
+                    let (w, h) = app.size();
+                    let area: i32 = app.frame_damage.as_ref().unwrap().iter().map(|r| r.w * r.h).sum();
+                    assert!(area < w * h, "scale {scale}: step {k} repaints less than the window");
+                }
+                if ended {
+                    break;
+                }
+            }
+            assert!(over > 0, "scale {scale}: steps drew over the kept pixels");
         }
     }
 
