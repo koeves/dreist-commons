@@ -145,6 +145,49 @@ pub fn render_region(
     }
 }
 
+/// The device rect of `r` (root coordinates) back to `under`'s pixels (a
+/// frame without the control at `path`), then that control drawn over them:
+/// what [`render_region`] gives there when the control draws over
+/// everything else.
+#[allow(clippy::too_many_arguments)]
+pub fn render_slid_over(
+    skin: &Skin,
+    fonts: &mut text::Fonts,
+    root: &Ctrl,
+    scale: f32,
+    custom: Option<&dyn render::CustomDraw>,
+    under: &tiny_skia::Pixmap,
+    pm: &mut tiny_skia::Pixmap,
+    path: &[usize],
+    r: ctrl::Rect,
+) {
+    let (x0, y0) = (r.x.max(0), r.y.max(0));
+    let (x1, y1) = ((r.x + r.w).min(root.rect.w), (r.y + r.h).min(root.rect.h));
+    let Some((dx, dy, dw, dh)) = device_cover(root, scale, r) else { return };
+    if under.width() != pm.width() || under.height() != pm.height() {
+        return;
+    }
+    let fw = pm.width() as usize;
+    let (dx, dy, dw, dh) = (dx as usize, dy as usize, dw as usize, dh as usize);
+    let src = under.data();
+    let dst = pm.data_mut();
+    for row in dy..dy + dh {
+        let a = (row * fw + dx) * 4;
+        dst[a..a + dw * 4].copy_from_slice(&src[a..a + dw * 4]);
+    }
+    let mut p = paint::Painter::new(pm, fonts, scale);
+    p.tx = 0.0;
+    p.ty = 0.0;
+    p.clip = (x0, y0, x1 - x0, y1 - y0);
+    let mut rd = render::Renderer::new(&skin.styles);
+    rd.custom = custom;
+    rd.cache = Some(&skin.cache);
+    // The root's own place, as `render_region` puts it.
+    p.tx = -root.rect.x as f32;
+    p.ty = -root.rect.y as f32;
+    rd.draw_path(&mut p, root, path);
+}
+
 /// Render with an open popup menu on top.
 pub fn render_with_overlay(
     skin: &Skin,

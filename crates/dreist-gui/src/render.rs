@@ -432,6 +432,38 @@ impl<'s> Renderer<'s> {
         self.draw_enabled(p, c);
     }
 
+    /// Draw the control at `path` under `root` alone, in its place and
+    /// cut to its panels' rects, as [`Renderer::draw`] of `root` draws it
+    /// (the painter's origin at `root`'s parent).
+    pub(crate) fn draw_path(&self, p: &mut Painter, root: &Ctrl, path: &[usize]) {
+        let Some((&last, panels)) = path.split_last() else { return };
+        let mut clips = Vec::new();
+        let (otx, oty) = (p.tx, p.ty);
+        let mut c = root;
+        for i in std::iter::once(None).chain(panels.iter().map(Some)) {
+            if let Some(&i) = i {
+                let Some(k) = c.children.get(i) else { break };
+                c = k;
+            }
+            let (x, y) = (p.tx as i32 + c.rect.x, p.ty as i32 + c.rect.y);
+            clips.push(p.push_clip(x, y, c.rect.w, c.rect.h));
+            p.tx = x as f32;
+            p.ty = y as f32;
+        }
+        if clips.len() == panels.len() + 1 && !p.clip_is_empty() {
+            if let Some(k) = c.children.get(last) {
+                let parent_on = self.parent_on.replace(c.on);
+                self.draw(p, k);
+                self.parent_on.set(parent_on);
+            }
+        }
+        for prev in clips.into_iter().rev() {
+            p.pop_clip(prev);
+        }
+        p.tx = otx;
+        p.ty = oty;
+    }
+
     /// Draw child `ch` of `c`, its path kept for `custom_paths`.
     fn draw_child(&self, p: &mut Painter, c: &Ctrl, ch: &Ctrl) {
         if self.custom_paths.is_none() {
@@ -462,7 +494,9 @@ impl<'s> Renderer<'s> {
         if ix >= cx + cw || iy >= cy + ch || ix + c.rect.w <= cx || iy + c.rect.h <= cy {
             return;
         }
-        let key = (c.draw_hash(), s.to_bits(), self.parent_on.get());
+        // Its own drawing does not depend on its place: a control that
+        // moved (a sliding dialog) keeps its pixels.
+        let key = (c.look_hash(), s.to_bits(), self.parent_on.get());
         // Only the part inside the clip (whole device pixels at whole scales).
         let (cx0, cy0) = ((cx as f32 * s).floor() as i32, (cy as f32 * s).floor() as i32);
         let (cx1, cy1) = (((cx + cw) as f32 * s).ceil() as i32, ((cy + ch) as f32 * s).ceil() as i32);
@@ -553,7 +587,7 @@ impl<'s> Renderer<'s> {
             if within.2 <= within.0 || within.3 <= within.1 || ((within.2 - within.0) as usize * (within.3 - within.1) as usize) < COVER_MIN {
                 continue;
             }
-            if let Some(cover) = inner.pixels.get(&(k.draw_hash(), s.to_bits(), c.on)).and_then(|kept| kept.cover) {
+            if let Some(cover) = inner.pixels.get(&(k.look_hash(), s.to_bits(), c.on)).and_then(|kept| kept.cover) {
                 let cut = ((x + cover.0).max(within.0), (y + cover.1).max(within.1), (x + cover.2).min(within.2), (y + cover.3).min(within.3));
                 if cut.2 > cut.0 && cut.3 > cut.1 {
                     cut_out(rects.get_or_insert_with(|| vec![area]), cut);

@@ -239,10 +239,25 @@ impl Ctrl {
     /// excluded but counted; attributes in any order). Fixed keys: equal
     /// states hash equally across runs.
     pub fn draw_hash(&self) -> u64 {
+        self.hash_at(Some((self.rect.x, self.rect.y)))
+    }
+
+    /// [`Ctrl::draw_hash`] without the place in its parent: the same for
+    /// a control that only moved (its own drawing is the same pixels).
+    pub fn look_hash(&self) -> u64 {
+        self.hash_at(None)
+    }
+
+    fn hash_at(&self, at: Option<(i32, i32)>) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut h = FxHasher::default();
         (&self.class, &self.name, &self.overload, &self.style, &self.text, self.id).hash(&mut h);
-        (self.rect.x, self.rect.y, self.rect.w, self.rect.h, self.zorder, self.visible, self.enabled, self.on, self.hover, self.value.to_bits(), self.children.len()).hash(&mut h);
+        // A tuple hashes its fields in turn: with the place, the same
+        // hash as the whole rect.
+        if let Some((x, y)) = at {
+            (x, y).hash(&mut h);
+        }
+        (self.rect.w, self.rect.h, self.zorder, self.visible, self.enabled, self.on, self.hover, self.value.to_bits(), self.children.len()).hash(&mut h);
         self.attrs.hash().hash(&mut h);
         for m in &self.meters {
             (m.value.to_bits(), m.level.to_bits(), m.peak.to_bits(), m.clip, m.hold).hash(&mut h);
